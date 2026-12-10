@@ -31,10 +31,22 @@ class FallbackInferenceProvider:
     def model(self) -> ProviderModel:
         return self._primary.model
 
+    @property
+    def supports_tools(self) -> bool:
+        return bool(getattr(self._primary, "supports_tools", False))
+
+    def _fallback_can_serve(self, request: ChatRequest) -> bool:
+        # A tool request carries tool specs and tool-role messages. A provider
+        # that cannot do tools would silently drop the specs and answer as if
+        # no tool existed, so such a request must fail instead of falling back.
+        return not request.tools or bool(getattr(self._fallback, "supports_tools", False))
+
     async def chat(self, request: ChatRequest) -> ChatResult:
         try:
             return await self._primary.chat(request)
         except ProviderError as exc:
+            if not self._fallback_can_serve(request):
+                raise
             logger.warning(
                 "Primary inference failed provider=%s code=%s; using fallback=%s",
                 exc.provider,
@@ -53,6 +65,8 @@ class FallbackInferenceProvider:
             async for event in stream:
                 yield event
         except ProviderError as exc:
+            if not self._fallback_can_serve(request):
+                raise
             logger.warning(
                 "Primary inference stream failed provider=%s code=%s; using fallback=%s",
                 exc.provider,

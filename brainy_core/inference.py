@@ -8,9 +8,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import AsyncIterator, Literal, Optional, Protocol, Tuple, runtime_checkable
+from typing import (
+    Any,
+    AsyncIterator,
+    Literal,
+    Mapping,
+    Optional,
+    Protocol,
+    Tuple,
+    runtime_checkable,
+)
 
-MessageRole = Literal["system", "user", "assistant"]
+MessageRole = Literal["system", "user", "assistant", "tool"]
+_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
 # Bounds one message's image payload so a single Telegram photo message cannot
 # balloon into an unbounded multimodal request.
@@ -28,6 +38,44 @@ class ProviderErrorCode(str, Enum):
 
 
 @dataclass(frozen=True)
+class ToolSpec:
+    """One function the model may call, described provider-neutrally.
+
+    ``parameters`` is a JSON Schema object. Adapters translate the spec into
+    their own wire format; handlers and use cases never see that format.
+    """
+
+    name: str
+    description: str
+    parameters: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Tool name must be non-empty.")
+        if not isinstance(self.description, str) or not self.description.strip():
+            raise ValueError("Tool description must be non-empty.")
+        if not isinstance(self.parameters, Mapping):
+            raise TypeError("Tool parameters must be a JSON Schema mapping.")
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A model-issued request to run one tool. ``arguments`` is raw JSON text."""
+
+    id: str
+    name: str
+    arguments: str = "{}"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("Tool call id must be non-empty.")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Tool call name must be non-empty.")
+        if not isinstance(self.arguments, str):
+            raise TypeError("Tool call arguments must be JSON text.")
+
+
+@dataclass(frozen=True)
 class ChatMessage:
     """A chat message understood by every inference provider.
 
@@ -36,25 +84,42 @@ class ChatMessage:
     cannot accept images should ignore this field or reject the request;
     ``ChatMessage`` itself only enforces the bound on how many a single
     message may carry.
+
+    Tool use adds two shapes: an ``assistant`` message may carry ``tool_calls``
+    (and then needs no text), and a ``tool`` message returns one call's output
+    and must name the ``tool_call_id`` it answers.
     """
 
     role: MessageRole
     content: str
     images: Tuple[str, ...] = field(default=())
+    tool_calls: Tuple[ToolCall, ...] = field(default=())
+    tool_call_id: Optional[str] = None
 
     def __post_init__(self) -> None:
-        if self.role not in {"system", "user", "assistant"}:
+        if self.role not in _ROLES:
             raise ValueError("Unsupported chat message role.")
         if not isinstance(self.content, str):
             raise ValueError("Chat message content must be text.")
+        tool_calls = tuple(self.tool_calls)
+        if not all(isinstance(call, ToolCall) for call in tool_calls):
+            raise TypeError("tool_calls must be ToolCall instances.")
+        if tool_calls and self.role != "assistant":
+            raise ValueError("Only assistant messages may carry tool calls.")
+        if self.role == "tool":
+            if not isinstance(self.tool_call_id, str) or not self.tool_call_id.strip():
+                raise ValueError("Tool messages must name the tool_call_id they answer.")
+        elif self.tool_call_id is not None:
+            raise ValueError("Only tool messages may carry a tool_call_id.")
         images = tuple(self.images)
         if len(images) > MAX_IMAGES_PER_MESSAGE:
             raise ValueError(f"A message may carry at most {MAX_IMAGES_PER_MESSAGE} images.")
         if not all(isinstance(image, str) and image.strip() for image in images):
             raise ValueError("images must be non-empty base64 strings.")
-        if not self.content.strip() and not images:
+        if not self.content.strip() and not images and not tool_calls:
             raise ValueError("Chat message content must be non-empty text.")
         object.__setattr__(self, "images", images)
+        object.__setattr__(self, "tool_calls", tool_calls)
 
 
 @dataclass(frozen=True)
@@ -65,8 +130,15 @@ class ChatRequest:
     max_output_tokens: int = 400
     temperature: float = 0.3
     request_id: Optional[str] = None
+    tools: Tuple[ToolSpec, ...] = field(default=())
 
     def __post_init__(self) -> None:
+        tools = tuple(self.tools)
+        if not all(isinstance(tool, ToolSpec) for tool in tools):
+            raise TypeError("tools must be ToolSpec instances.")
+        if len({tool.name for tool in tools}) != len(tools):
+            raise ValueError("Tool names must be unique.")
+        object.__setattr__(self, "tools", tools)
         messages = tuple(self.messages)
         if not messages:
             raise ValueError("At least one chat message is required.")
@@ -129,6 +201,9 @@ class ChatResult:
     finish_reason: Optional[str] = None
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
+    # Non-empty when the model asked to run tools instead of (or before) answering;
+    # ``text`` may then be empty.
+    tool_calls: Tuple[ToolCall, ...] = field(default=())
 
 
 @dataclass(frozen=True)

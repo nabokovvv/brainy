@@ -68,6 +68,7 @@ class Settings:
     rumble_python: str
     rumble_script: str
     web_enabled_default: bool
+    web_agent_enabled: bool
     search_backend: str
     search_fallback_backend: str
     search_quota_state_path: str
@@ -136,6 +137,9 @@ class Settings:
                 "RUMBLE_SCRIPT", "~/services/stt-rumble/transcribe.py"
             ).strip(),
             web_enabled_default=_env_bool(source.get("WEB_ENABLED_DEFAULT"), default=False),
+            # Web ON lets the model choose when to search. Set to false to return
+            # to the fixed search-then-answer pipeline without a code rollback.
+            web_agent_enabled=_env_bool(source.get("WEB_AGENT_ENABLED"), default=True),
             search_backend=source.get("SEARCH_BACKEND", "disabled").strip().lower(),
             search_fallback_backend=source.get("SEARCH_FALLBACK_BACKEND", "disabled")
             .strip()

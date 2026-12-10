@@ -73,9 +73,10 @@ from brainy_core.query_planner import plan_search_queries
 from brainy_core.providers.web_search import RotatingSearchProvider, build_rotating_provider
 from brainy_core.scheduling import StablePriorityQueue
 from brainy_core.source_exploration import SourceExploration, SourceExplorationStore
+from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
 from brainy_core.voice import RumbleTranscriber, WhisperCppTranscriber, WhisperTranscriber
 from localization import Translator
-from page_processor import PageFetcher
+from page_processor import PageFetcher, public_only_connector
 from telegram_renderer import sanitize_untrusted_markdown
 from storage import AsyncUserSettingsRepo, DEFAULT_MEMORY_BUDGET, SQLiteUserSettingsRepo
 from utils import strip_think
@@ -1147,6 +1148,149 @@ async def grounded_web_reply_handler(
         await asyncio.gather(draft_task, return_exceptions=True)
 
 
+# Whole-question budget for the tool loop: several model calls plus searches.
+_AGENT_DEADLINE_SECONDS = 90
+_AGENT_SOURCE_LIMIT = 3
+_AGENT_PROGRESS_KEYS = {
+    PROGRESS_SEARCH: "web_progress_searching",
+    PROGRESS_READ: "web_progress_reading",
+}
+
+
+async def agentic_web_reply_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    query: str,
+    *,
+    language: str,
+) -> None:
+    """Web ON: the model decides whether to search and which page to read.
+
+    Falls back to the fixed search-then-answer pipeline when no agent is
+    configured or the tool-capable provider fails, so Web ON keeps working on
+    the local model.
+    """
+    agent = context.application.bot_data.get("web_agent")
+    if agent is None:
+        await grounded_web_reply_handler(update, context, query, language=language)
+        return
+
+    reply_target = getattr(update, "effective_message", None) or update.message
+    translator = context.application.bot_data["translator"]
+    llm_semaphore = context.application.bot_data["llm_semaphore"]
+    chat_id = update.effective_chat.id
+    draft_id = next(_draft_ids)
+    draft_updates: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+    draft_task = asyncio.create_task(
+        _publish_draft_updates(context.bot, chat_id, draft_id, draft_updates)
+    )
+
+    def show_progress(kind: str) -> None:
+        key = _AGENT_PROGRESS_KEYS.get(kind)
+        if key is not None:
+            _queue_latest_draft(draft_updates, translator.get_string(key, language))
+
+    def show_text(text: str) -> None:
+        visible_preview = strip_think(text)
+        if visible_preview:
+            _queue_latest_draft(draft_updates, visible_preview)
+
+    use_fixed_pipeline = False
+    try:
+        started_at = time.perf_counter()
+        answer = None
+        try:
+            async with asyncio.timeout(_AGENT_DEADLINE_SECONDS):
+                answer = await agent.run(
+                    query,
+                    language,
+                    persona=_current_persona(context),
+                    history=get_history(chat_id, _current_memory_budget(context)),
+                    llm_gate=llm_semaphore,
+                    on_progress=show_progress,
+                    on_text=show_text,
+                )
+        except ProviderError as exc:
+            logger.warning(
+                "Agentic web reply provider failure code=%s; using fixed pipeline",
+                exc.code.value,
+            )
+            use_fixed_pipeline = True
+        if answer is not None:
+            answer_text = re.sub(r"<think>.*?</think>", "", answer.text, flags=re.S | re.I).strip()
+            # The model asked for the web and every search failed: do not pass an
+            # answer from memory off as a checked one.
+            if not answer_text or answer.web_failed:
+                await reply_target.reply_text(translator.get_string("web_unavailable", language))
+                return
+
+            await _finalize_draft(context.bot, chat_id, draft_id, draft_task, answer_text)
+            add_turn(
+                chat_id,
+                ChatMessage(role="user", content=query),
+                ChatMessage(role="assistant", content=answer_text),
+            )
+            elapsed_s = time.perf_counter() - started_at
+            logger.info(
+                "Agentic web reply completed provider=%s model=%s searches=%s pages=%s "
+                "steps=%s latency_ms=%.1f",
+                answer.model.provider,
+                answer.model.name,
+                answer.searches,
+                answer.pages_read,
+                answer.steps,
+                elapsed_s * 1000,
+            )
+            badge = _reply_footer(
+                context,
+                language,
+                icon="🌐" if answer.used_web else "⚡",
+                seconds=elapsed_s,
+                model_name=answer.model.name,
+            )
+            # Tool output is untrusted web content, so strip any link the model
+            # wrote and attach only the URLs the agent itself recorded.
+            safe_answer = sanitize_untrusted_markdown(answer_text, neutralize_plain_urls=True)
+            sources = answer.sources[:_AGENT_SOURCE_LIMIT]
+            message = f"{_close_dangling_code_fence(safe_answer)}\n\n{badge}"
+            if sources:
+                message += "\n\n" + "\n".join(
+                    f"{index}. [{_display_host(source.url)}]({source.url})"
+                    for index, source in enumerate(sources, start=1)
+                )
+            reply_markup = None
+            if answer.used_web:
+                exploration_token = uuid.uuid4().hex[:12]
+                source_exploration_store.put(
+                    exploration_token,
+                    SourceExploration(chat_id=chat_id, query=query, language=language),
+                )
+                reply_markup = get_web_answer_keyboard(context, language, exploration_token)
+            await send_rich(
+                update,
+                message,
+                link_preview_options=(
+                    _visible_link_preview(sources[0].url)
+                    if sources
+                    else LinkPreviewOptions(is_disabled=True)
+                ),
+                reply_markup=reply_markup,
+            )
+    except TimeoutError:
+        logger.warning("Agentic web reply exceeded its deadline")
+        await reply_target.reply_text(translator.get_string("error_timeout", language))
+    except Exception as exc:
+        logger.error("Agentic web reply failed type=%s", type(exc).__name__)
+        await reply_target.reply_text(translator.get_string("web_unavailable", language))
+    finally:
+        if not draft_task.done():
+            draft_task.cancel()
+        await asyncio.gather(draft_task, return_exceptions=True)
+
+    if use_fixed_pipeline:
+        await grounded_web_reply_handler(update, context, query, language=language)
+
+
 # ---------------------------------------------------------------------------#
 #                         Core Logic (Worker)                                #
 # ---------------------------------------------------------------------------#
@@ -1201,7 +1345,7 @@ async def worker(name: str, queue: StablePriorityQueue, app_data: dict):
                 # contexts that only provide the minimum application data.
                 context.application.bot_data.setdefault("translator", translator)
                 if route_intent is RouteIntent.WEB:
-                    await grounded_web_reply_handler(update, context, query, language=lang)
+                    await agentic_web_reply_handler(update, context, query, language=lang)
                 else:
                     await fast_reply_handler(
                         update, context, query, language=lang, images=request.images
@@ -1592,9 +1736,7 @@ async def main_async() -> None:
             timeout_seconds=config.SETTINGS.omnirouter_timeout_seconds,
             context_window=config.SETTINGS.omnirouter_context_tokens,
         )
-        inference_provider = FallbackInferenceProvider(
-            omnirouter_provider, ollama_provider
-        )
+        inference_provider = FallbackInferenceProvider(omnirouter_provider, ollama_provider)
     else:
         inference_provider = ollama_provider
 
@@ -1613,6 +1755,7 @@ async def main_async() -> None:
             import aiohttp
 
             page_client = aiohttp.ClientSession(
+                connector=public_only_connector(),
                 headers={"User-Agent": config.CUSTOM_USER_AGENT},
                 raise_for_status=False,
             )
@@ -1662,6 +1805,19 @@ async def main_async() -> None:
     application.bot_data["grounded_synthesizer"] = (
         GroundedSynthesizer(inference_provider) if search_provider is not None else None
     )
+    web_agent = None
+    if (
+        search_provider is not None
+        and config.SETTINGS.web_agent_enabled
+        and getattr(inference_provider, "supports_tools", False)
+    ):
+        web_agent = WebAgent(
+            inference_provider,
+            search_provider,
+            page_loader=page_fetcher.load if page_fetcher else None,
+        )
+    application.bot_data["web_agent"] = web_agent
+    logger.info("Web agent enabled=%s", web_agent is not None)
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("settings", settings))

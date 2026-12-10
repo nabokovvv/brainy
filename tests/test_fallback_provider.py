@@ -1,6 +1,7 @@
 import unittest
 
 from brainy_core.inference import (
+    ToolSpec,
     ChatMessage,
     ChatRequest,
     ChatResult,
@@ -119,6 +120,63 @@ class FallbackInferenceProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.text, "local")
         self.assertEqual(result.model.provider, "ollama")
         self.assertEqual(fallback.calls, 1)
+
+
+_TOOL = ToolSpec(name="web_search", description="Search.", parameters={"type": "object"})
+
+
+def _tool_request() -> ChatRequest:
+    return ChatRequest(messages=(ChatMessage("user", "latest news"),), tools=(_TOOL,))
+
+
+class FallbackToolRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_request_is_not_sent_to_a_fallback_without_tools(self):
+        # The local fallback would drop the tool specs and answer from memory as
+        # if it had searched, so the failure must reach the caller instead.
+        primary = _Provider("omnirouter", error=ProviderUnavailableError("omnirouter", 503))
+        primary.supports_tools = True
+        fallback = _Provider(
+            "ollama", ChatResult("local", ProviderModel("ollama", "local", True), 20)
+        )
+        provider = FallbackInferenceProvider(primary, fallback)
+
+        self.assertTrue(provider.supports_tools)
+        with self.assertRaises(ProviderUnavailableError):
+            await provider.chat(_tool_request())
+        self.assertEqual(fallback.calls, 0)
+
+    async def test_streamed_tool_request_is_not_sent_to_a_fallback_without_tools(self):
+        primary = _StreamingProvider(
+            "omnirouter", error=ProviderUnavailableError("omnirouter", 503)
+        )
+        fallback = _Provider(
+            "ollama", ChatResult("local", ProviderModel("ollama", "local", True), 20)
+        )
+        provider = FallbackInferenceProvider(primary, fallback)
+
+        with self.assertRaises(ProviderUnavailableError):
+            async for _ in provider.stream_chat(_tool_request()):
+                pass
+        self.assertEqual(fallback.calls, 0)
+
+    async def test_tool_request_falls_back_when_the_fallback_supports_tools(self):
+        primary = _Provider("omnirouter", error=ProviderUnavailableError("omnirouter", 503))
+        fallback = _Provider(
+            "other", ChatResult("ok", ProviderModel("other", "tool-model", False), 20)
+        )
+        fallback.supports_tools = True
+
+        result = await FallbackInferenceProvider(primary, fallback).chat(_tool_request())
+
+        self.assertEqual(result.text, "ok")
+        self.assertEqual(fallback.calls, 1)
+
+    async def test_supports_tools_follows_the_primary(self):
+        primary = _Provider("ollama")
+        fallback = _Provider("other")
+        fallback.supports_tools = True
+
+        self.assertFalse(FallbackInferenceProvider(primary, fallback).supports_tools)
 
 
 if __name__ == "__main__":

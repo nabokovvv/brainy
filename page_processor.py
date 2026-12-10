@@ -59,6 +59,43 @@ def _get_aiohttp():
     return aiohttp
 
 
+def public_only_resolver(inner=None):
+    """Return an aiohttp resolver that refuses any host with a non-public address.
+
+    ``fetch_page`` vets a hostname before requesting it, but aiohttp resolves the
+    name a second time when it connects. A hostname can therefore pass the check
+    with a public address and then connect to a loopback or LAN one (DNS
+    rebinding). Installing this resolver on the connector makes the connection
+    itself use only vetted addresses. IP-literal hosts bypass any resolver and
+    stay covered by ``is_safe_public_http_url``.
+    """
+
+    _get_aiohttp()
+    from aiohttp.abc import AbstractResolver
+    from aiohttp.resolver import DefaultResolver
+
+    class PublicOnlyResolver(AbstractResolver):
+        def __init__(self) -> None:
+            self._inner = inner if inner is not None else DefaultResolver()
+
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            results = await self._inner.resolve(host, port, family)
+            if not results or not all(is_global_ip_address(item["host"]) for item in results):
+                raise OSError("host resolves to a non-public address")
+            return results
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+    return PublicOnlyResolver()
+
+
+def public_only_connector():
+    """Connector for page fetching; create it inside the running event loop."""
+
+    return _get_aiohttp().TCPConnector(resolver=public_only_resolver())
+
+
 def _get_beautifulsoup():
     try:
         from bs4 import BeautifulSoup
@@ -116,7 +153,10 @@ async def fetch_page(session, url: str, retries: int = 2):
     timeout = aiohttp.ClientTimeout(total=10, connect=5)
     target_url = url
     redirect_count = 0
-    for attempt in range(retries):
+    attempt = 0
+    # Redirects are bounded by MAX_REDIRECTS and must not use up the retry budget:
+    # a trailing-slash redirect followed by a scheme redirect is already two hops.
+    while attempt < retries:
         host = urlparse(target_url).hostname or "unknown"
         try:
             async with session.get(
@@ -140,6 +180,7 @@ async def fetch_page(session, url: str, retries: int = 2):
                     continue
                 if response.status in {429, 503} and attempt < retries - 1:
                     await asyncio.sleep(2**attempt)
+                    attempt += 1
                     continue
                 if response.status != 200:
                     logger.warning("Fetch failed host=%s status=%s", host, response.status)
@@ -243,7 +284,7 @@ async def fetch_and_process_pages(urls, session=None):
     aiohttp = _get_aiohttp()
     own_session = session is None
     if own_session:
-        session = aiohttp.ClientSession()
+        session = aiohttp.ClientSession(connector=public_only_connector())
     try:
         unique_urls = list(dict.fromkeys(_canonical_page_url(url) for url in urls))[
             :MAX_PAGES_PER_REQUEST

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import unittest
 
-from brainy_core.inference import MAX_IMAGES_PER_MESSAGE, ChatMessage
+from brainy_core.inference import (
+    MAX_IMAGES_PER_MESSAGE,
+    ChatMessage,
+    ChatRequest,
+    ToolCall,
+    ToolSpec,
+)
 
 
 class ChatMessageImageTests(unittest.TestCase):
@@ -33,6 +39,43 @@ class ChatMessageImageTests(unittest.TestCase):
     def test_images_is_normalized_to_a_tuple(self) -> None:
         message = ChatMessage(role="user", content="caption", images=["a", "b"])
         self.assertEqual(message.images, ("a", "b"))
+
+
+class ToolContractTests(unittest.TestCase):
+    def test_assistant_may_carry_tool_calls_without_text(self) -> None:
+        call = ToolCall(id="c1", name="web_search", arguments='{"query": "x"}')
+        message = ChatMessage(role="assistant", content="", tool_calls=[call])
+        self.assertEqual(message.tool_calls, (call,))
+
+    def test_only_assistant_may_carry_tool_calls(self) -> None:
+        call = ToolCall(id="c1", name="web_search")
+        with self.assertRaisesRegex(ValueError, "Only assistant"):
+            ChatMessage(role="user", content="hi", tool_calls=(call,))
+
+    def test_tool_message_must_name_the_call_it_answers(self) -> None:
+        with self.assertRaisesRegex(ValueError, "tool_call_id"):
+            ChatMessage(role="tool", content="result")
+        message = ChatMessage(role="tool", content="result", tool_call_id="c1")
+        self.assertEqual(message.tool_call_id, "c1")
+
+    def test_tool_call_id_is_rejected_on_other_roles(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Only tool messages"):
+            ChatMessage(role="user", content="hi", tool_call_id="c1")
+
+    def test_tool_call_and_spec_reject_blank_names(self) -> None:
+        with self.assertRaises(ValueError):
+            ToolCall(id="c1", name=" ")
+        with self.assertRaises(ValueError):
+            ToolCall(id="", name="web_search")
+        with self.assertRaises(ValueError):
+            ToolSpec(name="", description="d", parameters={})
+
+    def test_request_rejects_duplicate_tool_names(self) -> None:
+        spec = ToolSpec(name="web_search", description="Search.", parameters={"type": "object"})
+        messages = (ChatMessage(role="user", content="hi"),)
+        self.assertEqual(ChatRequest(messages=messages, tools=[spec]).tools, (spec,))
+        with self.assertRaisesRegex(ValueError, "unique"):
+            ChatRequest(messages=messages, tools=(spec, spec))
 
 
 if __name__ == "__main__":

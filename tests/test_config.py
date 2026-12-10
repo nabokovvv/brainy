@@ -121,6 +121,12 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigurationError, message):
                     Settings.from_env({name: value})
 
+    def test_web_agent_is_on_by_default_and_can_be_switched_off(self) -> None:
+        self.assertTrue(Settings.from_env({}).web_agent_enabled)
+        self.assertFalse(Settings.from_env({"WEB_AGENT_ENABLED": "false"}).web_agent_enabled)
+        with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
+            Settings.from_env({"WEB_AGENT_ENABLED": "maybe"})
+
     def test_invalid_web_enabled_default_flag_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
             Settings.from_env({"WEB_ENABLED_DEFAULT": "sometimes"})

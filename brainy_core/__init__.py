@@ -16,6 +16,8 @@ from brainy_core.inference import (
     ProviderTimeoutError,
     ProviderUnavailableError,
     StreamingInferenceProvider,
+    ToolCall,
+    ToolSpec,
 )
 from brainy_core.routing import RouteIntent
 from brainy_core.search import SearchProvider, SearchQuery, SearchResult
@@ -44,6 +46,8 @@ __all__ = [
     "ProviderTimeoutError",
     "ProviderUnavailableError",
     "StreamingInferenceProvider",
+    "ToolCall",
+    "ToolSpec",
     "RouteIntent",
     "SearchProvider",
     "SearchQuery",

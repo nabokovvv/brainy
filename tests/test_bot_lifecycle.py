@@ -612,5 +612,194 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bot.user_request_snapshots.pop(chat_id, None)
 
 
+class _FakeAgent:
+    def __init__(self, outcome: object) -> None:
+        self.outcome = outcome
+        self.calls: list[dict[str, object]] = []
+
+    async def run(self, query: str, language: str, **kwargs: object):
+        self.calls.append({"query": query, "language": language, **kwargs})
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        on_progress = kwargs.get("on_progress")
+        if on_progress is not None:
+            on_progress("search")
+        return self.outcome
+
+
+def _agent_answer(text: str, *, sources=(), searches: int = 0, search_errors: int = 0):
+    from brainy_core.web_agent import AgentAnswer
+
+    return AgentAnswer(
+        text=text,
+        model=ProviderModel(provider="omnirouter", name="openai/gpt-oss-120b", is_local=False),
+        sources=tuple(sources),
+        searches=searches,
+        pages_read=0,
+        steps=2 if searches else 1,
+        search_errors=search_errors,
+    )
+
+
+class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Use the bot module's own memory functions: it was imported under a
+        # patched sys.modules, so a fresh brainy_core.memory import is another instance.
+        bot.clear(4242)
+        self.addCleanup(bot.clear, 4242)
+        self.message = _Message()
+        self.update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=4242),
+            effective_message=self.message,
+            message=self.message,
+        )
+        self.sent: list[tuple[str, dict[str, object]]] = []
+
+    def _context(self, agent: object | None, **bot_data: object):
+        return SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "en", "memory_budget": 1000},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "web_agent": agent,
+                    **bot_data,
+                }
+            ),
+        )
+
+    async def _run(self, context, query: str = "latest rust?") -> None:
+        async def capture(update_arg, text: str, **kwargs: object) -> None:
+            self.sent.append((text, kwargs))
+
+        with patch.object(bot, "send_rich", capture):
+            await bot.agentic_web_reply_handler(self.update, context, query, language="en")
+
+    async def test_web_answer_gets_app_sources_and_drops_model_links(self) -> None:
+        from brainy_core.web_agent import WebSource
+
+        agent = _FakeAgent(
+            _agent_answer(
+                "Rust 1.99, see [here](https://evil.example/x) or https://evil.example/y",
+                sources=(
+                    WebSource("https://blog.example.org/rust-199", "Rust 1.99", True),
+                    WebSource("https://www.example.com/releases", "Releases"),
+                    WebSource("https://c.example/3", "C"),
+                    WebSource("https://d.example/4", "D"),
+                ),
+                searches=1,
+            )
+        )
+        context = self._context(agent)
+
+        await self._run(context)
+
+        self.assertEqual(len(self.sent), 1)
+        text, kwargs = self.sent[0]
+        self.assertNotIn("](https://evil.example", text)
+        self.assertIn("`https://evil.example/y`", text)
+        self.assertIn("1. [Blog.example.org](https://blog.example.org/rust-199)", text)
+        self.assertIn("2. [Example.com](https://www.example.com/releases)", text)
+        self.assertIn("3. [C.example](https://c.example/3)", text)
+        self.assertNotIn("d.example", text)
+        self.assertIn("🌐 ", text)
+        self.assertIn("gpt-oss-120b", text)
+        self.assertIsNotNone(kwargs["reply_markup"])
+        self.assertEqual(self.message.replies, [])
+        self.assertEqual(agent.calls[0]["llm_gate"], context.application.bot_data["llm_semaphore"])
+        history = bot.get_history(4242, 1000)
+        self.assertEqual([m.role for m in history], ["user", "assistant"])
+        self.assertEqual(history[0].content, "latest rust?")
+
+    async def test_direct_answer_has_no_sources_or_explore_button(self) -> None:
+        agent = _FakeAgent(_agent_answer("Hello!"))
+
+        await self._run(self._context(agent), "hi")
+
+        text, kwargs = self.sent[0]
+        self.assertTrue(text.startswith("Hello!"))
+        self.assertIn("⚡ ", text)
+        self.assertNotIn("](http", text)
+        self.assertIsNone(kwargs["reply_markup"])
+
+    async def test_failed_web_is_reported_instead_of_an_unchecked_answer(self) -> None:
+        agent = _FakeAgent(_agent_answer("Probably 1.80.", searches=1, search_errors=1))
+
+        await self._run(self._context(agent))
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.message.replies, ["web_unavailable:en"])
+
+    async def test_provider_failure_uses_the_fixed_pipeline(self) -> None:
+        from brainy_core import ProviderUnavailableError
+
+        agent = _FakeAgent(ProviderUnavailableError("omnirouter", 503))
+        fallback_calls: list[tuple[str, str]] = []
+
+        async def fake_grounded(update, context, query, *, language, deep=False) -> None:
+            fallback_calls.append((query, language))
+
+        with patch.object(bot, "grounded_web_reply_handler", fake_grounded):
+            await self._run(self._context(agent))
+
+        self.assertEqual(fallback_calls, [("latest rust?", "en")])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.message.replies, [])
+
+    async def test_missing_agent_uses_the_fixed_pipeline(self) -> None:
+        fallback_calls: list[str] = []
+
+        async def fake_grounded(update, context, query, *, language, deep=False) -> None:
+            fallback_calls.append(query)
+
+        with patch.object(bot, "grounded_web_reply_handler", fake_grounded):
+            await self._run(self._context(None))
+
+        self.assertEqual(fallback_calls, ["latest rust?"])
+
+    async def test_deadline_and_unexpected_errors_reply_once(self) -> None:
+        class SlowAgent:
+            async def run(self, *args: object, **kwargs: object):
+                await asyncio.sleep(5)
+
+        with patch.object(bot, "_AGENT_DEADLINE_SECONDS", 0.01):
+            await self._run(self._context(SlowAgent()))
+        self.assertEqual(self.message.replies, ["error_timeout:en"])
+
+        self.message.replies.clear()
+        await self._run(self._context(_FakeAgent(RuntimeError("boom"))))
+        self.assertEqual(self.message.replies, ["web_unavailable:en"])
+        self.assertEqual(self.sent, [])
+
+    async def test_worker_sends_web_requests_to_the_agentic_handler(self) -> None:
+        queue = StablePriorityQueue(maxsize=1)
+        called = asyncio.Event()
+        seen: list[tuple[str, str]] = []
+        context = self._context(None)
+        await queue.put(1, bot.Request(self.update, context, 4242, "news?", "ru", RouteIntent.WEB))
+
+        async def fake_agentic(update, context, query, *, language) -> None:
+            seen.append((query, language))
+            called.set()
+
+        async def fake_typing(bot_instance, chat_id) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(bot, "agentic_web_reply_handler", fake_agentic),
+            patch.object(bot, "send_typing_periodically", fake_typing),
+        ):
+            task = asyncio.create_task(
+                bot.worker("test", queue, {"translator": _Translator(), "chat_locks": {}})
+            )
+            await asyncio.wait_for(called.wait(), timeout=1)
+            await asyncio.wait_for(queue.join(), timeout=1)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(seen, [("news?", "ru")])
+
+
 if __name__ == "__main__":
     unittest.main()

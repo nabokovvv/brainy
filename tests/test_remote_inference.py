@@ -7,7 +7,15 @@ from pathlib import Path
 
 import httpx
 
-from brainy_core import ChatMessage, ChatRequest, ProviderRequestError, ProviderUnavailableError
+from brainy_core import (
+    ChatMessage,
+    ChatRequest,
+    ProviderRequestError,
+    ProviderResponseError,
+    ProviderUnavailableError,
+    ToolCall,
+    ToolSpec,
+)
 from brainy_core.providers.remote import DailyRequestBudget, OpenAICompatibleRemoteProvider
 
 
@@ -184,6 +192,257 @@ class RemoteInferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["model"], "vendor/model:free")
         self.assertEqual(captured[0].headers["authorization"], "Bearer test-key")
         self.assertNotIn("private multilingual prompt", str(events[-1].result.model))
+
+
+SEARCH_TOOL = ToolSpec(
+    name="web_search",
+    description="Search the web.",
+    parameters={
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+)
+
+
+def _tool_provider(client: httpx.AsyncClient, tmp: str) -> OpenAICompatibleRemoteProvider:
+    return OpenAICompatibleRemoteProvider(
+        provider_name="omnirouter",
+        base_url="http://127.0.0.1:20131/v1",
+        api_key="test-key",
+        model="brainy-fast",
+        client=client,
+        budget=DailyRequestBudget(Path(tmp) / "budget.json", provider="omnirouter", limit=50),
+    )
+
+
+class RemoteToolCallTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tools_and_tool_messages_use_the_openai_wire_format(self) -> None:
+        captured: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(
+                200,
+                json={"model": "m", "choices": [{"message": {"content": "Final."}}]},
+                request=request,
+            )
+
+        call = ToolCall(id="call_1", name="web_search", arguments='{"query": "rust"}')
+        request = ChatRequest(
+            messages=(
+                ChatMessage("user", "latest rust?"),
+                ChatMessage("assistant", "", tool_calls=(call,)),
+                ChatMessage("tool", "[1] Rust 1.99", tool_call_id="call_1"),
+            ),
+            tools=(SEARCH_TOOL,),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                result = await _tool_provider(client, tmp).chat(request)
+
+        self.assertEqual(result.text, "Final.")
+        self.assertEqual(result.tool_calls, ())
+        payload = json.loads(captured[0].content)
+        self.assertEqual(
+            payload["tools"],
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "web_search",
+                        "description": "Search the web.",
+                        "parameters": SEARCH_TOOL.parameters,
+                    },
+                }
+            ],
+        )
+        self.assertEqual(
+            payload["messages"][1],
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "rust"}'},
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            payload["messages"][2],
+            {"role": "tool", "tool_call_id": "call_1", "content": "[1] Rust 1.99"},
+        )
+
+    async def test_plain_request_sends_no_tools_field(self) -> None:
+        captured: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(
+                200,
+                json={"model": "m", "choices": [{"message": {"content": "Hi."}}]},
+                request=request,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                await _tool_provider(client, tmp).chat(_request())
+
+        self.assertNotIn("tools", json.loads(captured[0].content))
+
+    async def test_chat_returns_tool_calls_when_content_is_null(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "openai/gpt-oss-120b",
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "fc_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "web_search",
+                                            "arguments": '{"query":"rust stable"}',
+                                        },
+                                    },
+                                    {
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_page",
+                                            "arguments": {"url": "u"},
+                                        },
+                                    },
+                                ],
+                            },
+                        }
+                    ],
+                },
+                request=request,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                result = await _tool_provider(client, tmp).chat(_request())
+
+        self.assertEqual(result.text, "")
+        self.assertEqual(result.finish_reason, "tool_calls")
+        self.assertEqual(
+            result.tool_calls,
+            (
+                ToolCall(id="fc_1", name="web_search", arguments='{"query":"rust stable"}'),
+                # Missing id and pre-decoded arguments are normalized.
+                ToolCall(id="call_1", name="read_page", arguments='{"url": "u"}'),
+            ),
+        )
+
+    async def test_chat_rejects_malformed_tool_calls_and_empty_replies(self) -> None:
+        bodies = (
+            {"choices": [{"message": {"content": None, "tool_calls": [{"function": {}}]}}]},
+            {"choices": [{"message": {"content": None, "tool_calls": "web_search"}}]},
+            {"choices": [{"message": {"content": None}}]},
+        )
+        for body in bodies:
+
+            async def handler(request: httpx.Request, body=body) -> httpx.Response:
+                return httpx.Response(200, json={"model": "m", **body}, request=request)
+
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    with self.assertRaises(ProviderResponseError):
+                        await _tool_provider(client, tmp).chat(_request())
+
+    async def test_stream_assembles_tool_calls_split_across_chunks(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            chunks = (
+                {"model": "openai/gpt-oss-120b", "choices": [{"delta": {"role": "assistant"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "fc_9",
+                                        "type": "function",
+                                        "function": {"name": "web_search", "arguments": ""},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [{"index": 0, "function": {"arguments": '{"que'}}]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": 'ry":"rust"}'}},
+                                    {"index": 1, "id": "fc_10", "function": {"name": "read_page"}},
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                {"choices": [], "usage": {"total_tokens": 9}},
+            )
+            body = (
+                "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=body.encode(), request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                events = [
+                    event
+                    async for event in _tool_provider(client, tmp).stream_chat(
+                        ChatRequest(messages=(ChatMessage("user", "q"),), tools=(SEARCH_TOOL,))
+                    )
+                ]
+
+        self.assertEqual(len(events), 1)
+        result = events[0].result
+        self.assertEqual(result.text, "")
+        self.assertEqual(result.finish_reason, "tool_calls")
+        self.assertEqual(result.model.name, "openai/gpt-oss-120b")
+        self.assertEqual(
+            result.tool_calls,
+            (
+                ToolCall(id="fc_9", name="web_search", arguments='{"query":"rust"}'),
+                ToolCall(id="fc_10", name="read_page", arguments="{}"),
+            ),
+        )
+
+    async def test_stream_without_text_or_tool_calls_is_still_an_error(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                request=request,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with self.assertRaises(ProviderResponseError):
+                    async for _ in _tool_provider(client, tmp).stream_chat(_request()):
+                        pass
 
 
 async def _no_sleep() -> None:

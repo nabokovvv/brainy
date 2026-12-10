@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 import httpx
 
 from brainy_core.inference import (
+    ChatMessage,
     ChatRequest,
     ChatResult,
     ChatStreamEvent,
@@ -30,6 +31,7 @@ from brainy_core.inference import (
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    ToolCall,
 )
 
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -147,6 +149,11 @@ class RetryPolicy:
 class OpenAICompatibleRemoteProvider:
     """A pinned single-model route with a shared client and one logical-request budget."""
 
+    # OpenAI-style function calling is part of this wire format, so callers may
+    # send ``ChatRequest.tools`` here. Whether the routed model honours them is a
+    # property of the model, not of this adapter.
+    supports_tools = True
+
     def __init__(
         self,
         *,
@@ -217,6 +224,7 @@ class OpenAICompatibleRemoteProvider:
     async def stream_chat(self, request: ChatRequest) -> AsyncIterator[ChatStreamEvent]:
         self._reserve()
         text_parts: list[str] = []
+        tool_parts: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         response_model = self._model.name
         await self._rate_budget.acquire()
@@ -245,6 +253,7 @@ class OpenAICompatibleRemoteProvider:
                             except ValueError:
                                 raise ProviderResponseError(self._model.provider) from None
                             delta, chunk_finish, chunk_model = _stream_fields(chunk)
+                            _merge_tool_call_deltas(chunk, tool_parts)
                             response_model = chunk_model or response_model
                             finish_reason = chunk_finish or finish_reason
                             if delta:
@@ -255,7 +264,8 @@ class OpenAICompatibleRemoteProvider:
         except TimeoutError:
             raise ProviderTimeoutError(self._model.provider) from None
         text = "".join(text_parts).strip()
-        if not text:
+        tool_calls = _finish_tool_calls(tool_parts)
+        if not text and not tool_calls:
             raise ProviderResponseError(self._model.provider)
         yield ChatStreamEvent(
             result=ChatResult(
@@ -268,6 +278,7 @@ class OpenAICompatibleRemoteProvider:
                 ),
                 latency_ms=(time.monotonic() - started) * 1000,
                 finish_reason=finish_reason,
+                tool_calls=tool_calls,
             )
         )
 
@@ -315,13 +326,23 @@ class OpenAICompatibleRemoteProvider:
     def _payload(self, request: ChatRequest, *, stream: bool) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self._model.name,
-            "messages": [
-                {"role": message.role, "content": message.content} for message in request.messages
-            ],
+            "messages": [_message_payload(message) for message in request.messages],
             "max_tokens": request.max_output_tokens,
             "temperature": request.temperature,
             "stream": stream,
         }
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": dict(tool.parameters),
+                    },
+                }
+                for tool in request.tools
+            ]
         if stream:
             payload["stream_options"] = {"include_usage": True}
         return payload
@@ -412,10 +433,13 @@ def _json_object(response: httpx.Response) -> Mapping[str, Any]:
 def _chat_result(data: Mapping[str, Any], model: ProviderModel, latency_ms: float) -> ChatResult:
     try:
         choice = data["choices"][0]
-        text = choice["message"]["content"].strip()
-    except (KeyError, IndexError, TypeError, AttributeError):
+        message = choice["message"]
+        # ``content`` is null when the model only asks for tool calls.
+        text = (message.get("content") or "").strip()
+        tool_calls = _parse_tool_calls(message.get("tool_calls"))
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
         raise ProviderResponseError(model.provider) from None
-    if not text:
+    if not text and not tool_calls:
         raise ProviderResponseError(model.provider)
     usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
     response_model = data.get("model", model.name)
@@ -428,7 +452,107 @@ def _chat_result(data: Mapping[str, Any], model: ProviderModel, latency_ms: floa
         finish_reason=choice.get("finish_reason") if isinstance(choice, Mapping) else None,
         input_tokens=usage.get("prompt_tokens") if isinstance(usage, Mapping) else None,
         output_tokens=usage.get("completion_tokens") if isinstance(usage, Mapping) else None,
+        tool_calls=tool_calls,
     )
+
+
+def _message_payload(message: ChatMessage) -> dict[str, Any]:
+    """Render one ``ChatMessage`` in the OpenAI chat-completions wire format."""
+
+    if message.role == "tool":
+        return {"role": "tool", "tool_call_id": message.tool_call_id, "content": message.content}
+    payload: dict[str, Any] = {"role": message.role, "content": message.content}
+    if message.tool_calls:
+        payload["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }
+            for call in message.tool_calls
+        ]
+    return payload
+
+
+def _parse_tool_calls(raw: object) -> tuple[ToolCall, ...]:
+    """Normalize a non-streamed ``message.tool_calls`` list; raise ValueError if malformed."""
+
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("tool_calls must be a list")
+    calls: list[ToolCall] = []
+    for index, item in enumerate(raw):
+        function = item.get("function") if isinstance(item, Mapping) else None
+        if not isinstance(function, Mapping):
+            raise ValueError("tool call without a function")
+        name = function.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("tool call without a name")
+        arguments = function.get("arguments")
+        if arguments is None or arguments == "":
+            arguments = "{}"
+        elif not isinstance(arguments, str):
+            # A few OpenAI-compatible backends return the arguments already decoded.
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        call_id = item.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            call_id = f"call_{index}"
+        calls.append(ToolCall(id=call_id, name=name.strip(), arguments=arguments))
+    return tuple(calls)
+
+
+def _merge_tool_call_deltas(data: object, parts: dict[int, dict[str, str]]) -> None:
+    """Accumulate streamed tool-call fragments by their ``index``.
+
+    The name and id arrive once; ``arguments`` arrives as JSON text split over
+    many chunks. Malformed fragments are skipped: a call that never gets a name
+    is dropped when the stream ends.
+    """
+
+    choices = data.get("choices") if isinstance(data, Mapping) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        return
+    delta = choices[0].get("delta")
+    raw = delta.get("tool_calls") if isinstance(delta, Mapping) else None
+    if not isinstance(raw, list):
+        return
+    for position, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            continue
+        index = item.get("index")
+        if isinstance(index, bool) or not isinstance(index, int):
+            index = position
+        slot = parts.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        call_id = item.get("id")
+        if isinstance(call_id, str) and call_id.strip():
+            slot["id"] = call_id
+        function = item.get("function")
+        if not isinstance(function, Mapping):
+            continue
+        name = function.get("name")
+        if isinstance(name, str):
+            slot["name"] += name
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            slot["arguments"] += arguments
+
+
+def _finish_tool_calls(parts: Mapping[int, Mapping[str, str]]) -> tuple[ToolCall, ...]:
+    calls: list[ToolCall] = []
+    for index in sorted(parts):
+        slot = parts[index]
+        name = slot["name"].strip()
+        if not name:
+            continue
+        calls.append(
+            ToolCall(
+                id=slot["id"] or f"call_{index}",
+                name=name,
+                arguments=slot["arguments"] or "{}",
+            )
+        )
+    return tuple(calls)
 
 
 def _stream_fields(data: object) -> tuple[str, str | None, str | None]:

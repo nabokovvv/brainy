@@ -7,7 +7,14 @@ from pathlib import Path
 
 from brainy_core.web_safety import is_safe_public_http_url
 from brainy_core.search import SearchQuery, SearchResult
-from page_processor import _canonical_page_url, _read_bounded_body, chunk_text, fetch_page
+from page_processor import (
+    MAX_REDIRECTS,
+    _canonical_page_url,
+    _read_bounded_body,
+    chunk_text,
+    fetch_page,
+    public_only_resolver,
+)
 from wikidata_mapper import _escape_sparql_literal, _get_p31_for_qid, get_qid_from_entity
 
 
@@ -170,6 +177,55 @@ class ResearchContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await fetch_page(session, "https://example.com/start"))
         self.assertEqual(session.requested, ["https://example.com/start"])
 
+    async def test_redirect_chain_within_the_limit_does_not_use_up_retries(self) -> None:
+        # Seen live: /downloads -> http://.../downloads/ -> https://.../downloads/.
+        html = b"<html><body>Downloads</body></html>"
+        session = FixtureSession(
+            {
+                "https://example.com/a": FixtureResponse(
+                    301, {"Location": "http://example.com/a/"}
+                ),
+                "http://example.com/a/": FixtureResponse(
+                    301, {"Location": "https://example.com/a/"}
+                ),
+                "https://example.com/a/": FixtureResponse(
+                    200, {"Content-Type": "text/html; charset=utf-8"}, html
+                ),
+            }
+        )
+        with patch("page_processor._host_resolves_only_to_public_addresses", return_value=True):
+            body = await fetch_page(session, "https://example.com/a")
+
+        self.assertEqual(body, html.decode())
+        self.assertEqual(
+            session.requested,
+            ["https://example.com/a", "http://example.com/a/", "https://example.com/a/"],
+        )
+
+    async def test_redirect_chain_over_the_limit_is_rejected(self) -> None:
+        session = FixtureSession(
+            {
+                f"https://example.com/{index}": FixtureResponse(302, {"Location": f"/{index + 1}"})
+                for index in range(MAX_REDIRECTS + 3)
+            }
+        )
+        with patch("page_processor._host_resolves_only_to_public_addresses", return_value=True):
+            self.assertIsNone(await fetch_page(session, "https://example.com/0"))
+        self.assertEqual(len(session.requested), MAX_REDIRECTS + 1)
+
+    async def test_rate_limited_page_is_retried_once_then_given_up(self) -> None:
+        session = FixtureSession({"https://example.com/busy": FixtureResponse(429)})
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        with (
+            patch("page_processor._host_resolves_only_to_public_addresses", return_value=True),
+            patch("page_processor.asyncio.sleep", no_sleep),
+        ):
+            self.assertIsNone(await fetch_page(session, "https://example.com/busy"))
+        self.assertEqual(session.requested, ["https://example.com/busy"] * 2)
+
     async def test_oversized_body_fixture_is_rejected(self) -> None:
         response = SimpleNamespace(
             headers={"Content-Length": "11"},
@@ -177,6 +233,32 @@ class ResearchContractTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(ValueError):
             await _read_bounded_body(response, limit=10)
+
+    async def test_connection_resolver_refuses_hosts_with_any_non_public_address(self) -> None:
+        # fetch_page vets the hostname, then aiohttp resolves it again to connect.
+        # The connector's resolver must refuse a name that now points inside.
+        class FixtureResolver:
+            def __init__(self, hosts):
+                self.hosts = hosts
+                self.closed = False
+
+            async def resolve(self, host, port=0, family=None):
+                return [{"hostname": host, "host": item, "port": port} for item in self.hosts]
+
+            async def close(self):
+                self.closed = True
+
+        public = public_only_resolver(FixtureResolver(["93.184.216.34", "1.1.1.1"]))
+        resolved = await public.resolve("example.com", 443)
+        self.assertEqual([item["host"] for item in resolved], ["93.184.216.34", "1.1.1.1"])
+
+        for hosts in (["127.0.0.1"], ["93.184.216.34", "192.168.1.10"], ["::1"], []):
+            with self.subTest(hosts=hosts), self.assertRaises(OSError):
+                await public_only_resolver(FixtureResolver(hosts)).resolve("rebind.example", 80)
+
+        inner = FixtureResolver(["1.1.1.1"])
+        await public_only_resolver(inner).close()
+        self.assertTrue(inner.closed)
 
     def test_research_logs_do_not_include_response_or_page_content(self) -> None:
         sources = "\n".join(
