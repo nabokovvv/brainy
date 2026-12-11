@@ -202,13 +202,9 @@ class SearchReadsPagesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("погоде", first_block)
         self.assertNotIn("Page excerpt", tool_output.split("\n\n")[1])
         self.assertEqual(answer.pages_read, 3)
+        # "90,06" is 90,0556 rounded: only the page holding it is shown under the answer.
         self.assertEqual(
-            [(s.url, s.read) for s in answer.sources][:3],
-            [
-                ("https://cbr.example.ru/rates", True),
-                ("https://news.example.com/eur", True),
-                ("https://blog.example.org/eur", True),
-            ],
+            [(s.url, s.read) for s in answer.sources], [("https://cbr.example.ru/rates", True)]
         )
 
     async def test_a_slow_or_broken_page_does_not_hold_up_the_answer(self) -> None:

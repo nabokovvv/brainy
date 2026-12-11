@@ -61,6 +61,28 @@ class RankSourcesTests(unittest.TestCase):
 
         self.assertEqual(picked, [1, 0])
 
+    def test_a_rounded_figure_still_points_at_its_page(self) -> None:
+        candidates = [
+            ("https://a.example/1", "Курс евро за неделю: от 89 до 93."),
+            ("https://b.example/2", "Официальный курс евро — 89,8726 руб."),
+        ]
+
+        self.assertEqual(rank_sources(candidates, "Курс евро — 89,87 ₽."), [1])
+        # Rounding is to the answer's own places: "90" does not match "89,8726".
+        self.assertEqual(rank_sources(candidates, "Курс около 90 ₽ и 93,1."), [0, 1])
+
+    def test_a_two_digit_figure_orders_but_does_not_drop(self) -> None:
+        candidates = [
+            ("https://a.example/1", "Antonio Guterres is the UN Secretary-General."),
+            ("https://b.example/2", "Guterres' term ends on 31 December 2026."),
+        ]
+
+        picked = rank_sources(
+            candidates, "Гутерриш, срок истекает 31 декабря 2026 года.", "Кто генсек ООН?"
+        )
+
+        self.assertEqual(picked, [1, 0])
+
     def test_no_evidence_keeps_the_callers_order(self) -> None:
         candidates = [("https://a.example/1", "x"), ("https://b.example/2", "y")]
 

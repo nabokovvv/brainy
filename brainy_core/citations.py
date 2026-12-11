@@ -2,10 +2,12 @@
 
 Search order is not evidence: a live answer quoted the central bank's euro rate
 from the fourth page it read, while the three links under it pointed at news
-sites (two of them on one host). Here a source is kept when the text the model
-was shown from it contains a figure of the answer, and sources are ordered by
-how much of the answer they hold. Dates do not count: "на 11.12.2026" is on
-every page about today's rate and says when, not what.
+sites (two of them on one host). Here sources are ordered by how much of the
+answer the text the model saw from them holds - its figures first, then its
+words - and when the answer has a specific figure (three digits or more, such as
+"89,87"), only the sources holding one of its figures stay. Dates do not count:
+"на 11.12.2026" is on every page about today's rate and says when, not what. A
+two-digit number ("31 декабря", "$20") is too common to drop a source on.
 """
 
 from __future__ import annotations
@@ -46,29 +48,60 @@ def site(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def _digits(figure: str) -> int:
+    return sum(char.isdigit() for char in figure)
+
+
+def _holds(answer_figure: str, seen: set[str]) -> bool:
+    """The answer may round what the page says: "89,87" is "89,8726" to two places."""
+
+    if answer_figure in seen:
+        return True
+    if "." not in answer_figure:
+        return False
+    places = len(answer_figure.split(".")[-1])
+    try:
+        target = float(answer_figure)
+    except ValueError:
+        return False
+    for figure in seen:
+        if "." not in figure:
+            continue
+        try:
+            value = float(figure)
+        except ValueError:
+            continue
+        if round(value, places) == target or figure.startswith(answer_figure):
+            return True
+    return False
+
+
 def rank_sources(
     candidates: Sequence[tuple[str, str]], answer: str, question: str = ""
 ) -> list[int]:
     """Indexes into ``candidates`` (url, text seen from it) to show, best first.
 
-    Figures decide which sources stay: when some candidates hold a figure of the
-    answer that others do not, only those stay. Words only order them - a filter
-    on words would drop a page the answer paraphrased in another language. One
-    index per site; ties keep the given order, which is the caller's preference.
+    Score: the digits of the answer's figures a candidate holds, then the words
+    it shares with the answer. A specific figure (three or more digits) found in
+    some candidate drops the candidates holding none of the answer's figures.
+    Words only order: a filter on words would drop a page the answer paraphrased
+    in another language. One index per site; ties keep the given order.
     """
 
-    seen = [(figures(text), stems(text)) for _, text in candidates]
     # What the question already says (its amount, its words) is no sign of use.
     answer_figures = figures(answer) - figures(question)
     answer_words = stems(answer) - stems(question)
-    support = [
-        (len(answer_figures & seen_figures), len(answer_words & seen_words))
-        for seen_figures, seen_words in seen
-    ]
+    held: list[set[str]] = []
+    shared_words: list[int] = []
+    for _, text in candidates:
+        seen_figures = figures(text)
+        held.append({figure for figure in answer_figures if _holds(figure, seen_figures)})
+        shared_words.append(len(answer_words & stems(text)))
+    support = [sum(_digits(figure) for figure in found) for found in held]
     order = list(range(len(candidates)))
-    if any(found for found, _ in support):
-        order = [index for index in order if support[index][0]]
-    order.sort(key=lambda index: (-support[index][0], -support[index][1]))
+    if any(_digits(figure) >= 3 for found in held for figure in found):
+        order = [index for index in order if held[index]]
+    order.sort(key=lambda index: (-support[index], -shared_words[index]))
     picked: list[int] = []
     sites: set[str] = set()
     for index in order:
