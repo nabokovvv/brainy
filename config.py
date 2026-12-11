@@ -118,10 +118,10 @@ class Settings:
                 default=65_536,
                 name="OLLAMA_CONTEXT_TOKENS",
             ),
-            # Files are personal content: by default they are read by the local
-            # model and never reach a remote provider. "chat" sends them through
-            # the same provider as chat messages.
-            document_llm=source.get("DOCUMENT_LLM", "local").strip().lower(),
+            # Owner decision: uploaded files go to the same provider as chat
+            # messages, which gives the full text budget and better answers.
+            # "local" keeps the text on the machine and answers with the local model.
+            document_llm=source.get("DOCUMENT_LLM", "chat").strip().lower(),
             whisper_model=source.get("WHISPER_MODEL", "base").strip(),
             # The deployed Mac mini has a locally managed whisper.cpp large-v3 model.
             # Keep the Python implementation as an explicit development override so a

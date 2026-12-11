@@ -1044,12 +1044,13 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history[0].content, "что тут?\n[document: report.pdf]")
         self.assertNotIn("1250", history[0].content)
 
-    async def test_files_are_answered_by_the_local_model_by_default(self) -> None:
+    async def test_local_document_mode_answers_with_the_local_model(self) -> None:
         remote_provider = _CapturingProvider()
         local_provider = _CapturingProvider()
         context = self._context(remote_provider, local_provider=local_provider)
 
-        await self._run_fast(context, self._request(documents=(self._extracted(),)))
+        with patch.object(bot.config, "DOCUMENT_LLM", "local"):
+            await self._run_fast(context, self._request(documents=(self._extracted(),)))
 
         self.assertEqual(remote_provider.requests, [])
         self.assertEqual(len(local_provider.requests), 1)

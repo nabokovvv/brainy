@@ -20,19 +20,19 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(settings.web_enabled_default)
         self.assertEqual(settings.whisper_backend, "cpp")
 
-    def test_documents_are_read_locally_by_default(self) -> None:
+    def test_documents_go_to_the_chat_provider_by_default(self) -> None:
         settings = Settings.from_env({})
 
         settings.validate()
 
-        self.assertEqual(settings.document_llm, "local")
+        self.assertEqual(settings.document_llm, "chat")
 
-    def test_document_llm_accepts_the_chat_provider(self) -> None:
-        settings = Settings.from_env({"DOCUMENT_LLM": " CHAT "})
+    def test_document_llm_accepts_the_local_model(self) -> None:
+        settings = Settings.from_env({"DOCUMENT_LLM": " LOCAL "})
 
         settings.validate()
 
-        self.assertEqual(settings.document_llm, "chat")
+        self.assertEqual(settings.document_llm, "local")
 
     def test_unknown_document_llm_is_rejected(self) -> None:
         settings = Settings.from_env({"DOCUMENT_LLM": "remote-ish"})

@@ -879,9 +879,8 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
         user_job_trackers[chat_id] = new_job
 
 
-# The local model is reached through Ollama's OpenAI-compatible endpoint, which
-# takes no context-window option, so a long document is cut to a size that still
-# leaves room for the prompt and the answer.
+# DOCUMENT_LLM=local answers files with the small local model, so that mode
+# carries a shorter text budget to keep replies fast.
 _LOCAL_DOCUMENT_CHARS = 8_000
 _DOCUMENT_EXTRACT_SECONDS = 60
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -983,8 +982,8 @@ async def fast_reply_handler(
     try:
         provider = context.application.bot_data.get("inference_provider")
         if extracted and config.DOCUMENT_LLM == "local":
-            # Files are personal content: they are answered by the local model
-            # unless the owner explicitly opts into the chat provider.
+            # DOCUMENT_LLM=local keeps file text on the machine: the local model
+            # answers instead of the chat provider.
             local_provider = context.application.bot_data.get("local_inference_provider")
             if local_provider is not None:
                 provider = local_provider
