@@ -11,7 +11,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from brainy_core import ChatResult, ChatStreamEvent, ProviderModel, RouteIntent
+from brainy_core import ChatResult, ChatStreamEvent, ProviderModel, RouteIntent, ToolCall
+from brainy_core.images import DailyAttemptLimiter, GeneratedImage, ImageError
 from brainy_core.scheduling import StablePriorityQueue
 
 
@@ -63,7 +64,7 @@ def _load_bot_with_telegram_stub():
     )
 
     telegram_constants = types.ModuleType("telegram.constants")
-    telegram_constants.ChatAction = SimpleNamespace(TYPING="typing")
+    telegram_constants.ChatAction = SimpleNamespace(TYPING="typing", UPLOAD_PHOTO="upload_photo")
     telegram_constants.ParseMode = SimpleNamespace(MARKDOWN_V2="MarkdownV2")
 
     telegram_error = types.ModuleType("telegram.error")
@@ -813,9 +814,9 @@ class _RecordedHandler:
 
 
 class HandlerRegistrationTests(unittest.TestCase):
-    def test_document_uploads_do_not_block_other_updates(self) -> None:
+    def _registered(self, **bot_data: object) -> list[_RecordedHandler]:
         added: list[_RecordedHandler] = []
-        application = SimpleNamespace(add_handler=added.append)
+        application = SimpleNamespace(add_handler=added.append, bot_data=bot_data)
         any_filter = _DummyFilter()
         fake_filters = SimpleNamespace(
             TEXT=any_filter,
@@ -831,11 +832,407 @@ class HandlerRegistrationTests(unittest.TestCase):
             patch.object(bot, "CallbackQueryHandler", _RecordedHandler),
         ):
             bot._register_handlers(application)
+        return added
+
+    def test_document_uploads_do_not_block_other_updates(self) -> None:
+        added = self._registered()
 
         by_callback = {handler.args[-1]: handler for handler in added}
         self.assertIs(by_callback[bot.handle_document_message].kwargs.get("block"), False)
         self.assertNotIn("block", by_callback[bot.handle_message].kwargs)
         self.assertEqual(len(added), 8)
+
+    def test_image_command_exists_only_when_a_generator_is_configured(self) -> None:
+        without = {handler.args[-1] for handler in self._registered(image_generator=None)}
+        added = self._registered(image_generator=object())
+
+        by_callback = {handler.args[-1]: handler for handler in added}
+        self.assertNotIn(bot.image_command, without)
+        self.assertEqual(by_callback[bot.image_command].args[0], "image")
+        self.assertIs(by_callback[bot.image_command].kwargs.get("block"), False)
+        self.assertEqual(len(added), 9)
+
+
+class _ImageMessage(_Message):
+    def __init__(self, *, photo_fails: bool = False) -> None:
+        super().__init__()
+        self.photo_fails = photo_fails
+        self.photos: list[tuple[object, dict[str, object]]] = []
+        self.documents: list[tuple[object, dict[str, object]]] = []
+
+    async def reply_photo(self, photo: object, **kwargs: object) -> None:
+        if self.photo_fails:
+            raise _TelegramError("PHOTO_INVALID_DIMENSIONS")
+        self.photos.append((photo, kwargs))
+
+    async def reply_document(self, document: object, **kwargs: object) -> None:
+        self.documents.append((document, kwargs))
+
+
+class _ImageGeneratorStub:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.prompts: list[str] = []
+
+    async def generate(self, prompt: str) -> GeneratedImage:
+        self.prompts.append(prompt)
+        if self.error is not None:
+            raise self.error
+        return GeneratedImage(
+            data=b"\xff\xd8\xff picture",
+            mime_type="image/jpeg",
+            extension="jpg",
+            model="vendor/image-model",
+            latency_ms=1500.0,
+        )
+
+
+class ImageCommandTests(unittest.IsolatedAsyncioTestCase):
+    CHAT_ID = 7
+    USER_ID = 42
+
+    def _context(self, generator: object, *, limit: int = 1, args: tuple[str, ...] = ("a", "fox")):
+        self.limiter = DailyAttemptLimiter(limit)
+        self.budget = bot.ImageToolBudget(generator, self.limiter, asyncio.Semaphore(1))
+        bot_data: dict[str, object] = {
+            "translator": _Translator(),
+            "image_generator": generator,
+            "image_tool_budget": self.budget,
+        }
+        return SimpleNamespace(
+            bot=_Bot(),
+            args=list(args),
+            chat_data={"language": "en"},
+            application=SimpleNamespace(bot_data=bot_data),
+        )
+
+    async def _send(
+        self,
+        context,
+        message: _ImageMessage | None,
+        *,
+        chat_id: int = CHAT_ID,
+        user_id: int = USER_ID,
+        sender_is_bot: bool = False,
+    ) -> None:
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=chat_id),
+            effective_user=SimpleNamespace(id=user_id, is_bot=sender_is_bot),
+            effective_message=message,
+            message=message,
+        )
+        await bot.image_command(update, context)
+
+    async def test_picture_is_sent_as_a_photo(self) -> None:
+        generator = _ImageGeneratorStub()
+        message = _ImageMessage()
+
+        await self._send(self._context(generator, args=("a", "red", "fox")), message)
+
+        self.assertEqual(generator.prompts, ["a red fox"])
+        self.assertEqual(message.replies, [])
+        self.assertEqual(message.documents, [])
+        ((picture, kwargs),) = message.photos
+        self.assertEqual(picture.filename, "image.jpg")
+        self.assertEqual(kwargs, {"caption": "🎨 1.5s · image-model"})
+
+    async def test_missing_description_shows_usage_and_costs_nothing(self) -> None:
+        generator = _ImageGeneratorStub()
+        message = _ImageMessage()
+
+        await self._send(self._context(generator, args=()), message)
+
+        self.assertEqual(message.replies, ["image_usage:en"])
+        self.assertEqual(generator.prompts, [])
+        self.assertTrue(self.limiter.reserve(self.USER_ID))
+
+    async def test_daily_allowance_stops_further_requests(self) -> None:
+        generator = _ImageGeneratorStub()
+        context = self._context(generator, limit=1)
+        first, second = _ImageMessage(), _ImageMessage()
+
+        await self._send(context, first)
+        await self._send(context, second)
+
+        self.assertEqual(len(first.photos), 1)
+        self.assertEqual(second.replies, ["error_image_limit:en"])
+        self.assertEqual(second.photos, [])
+        self.assertEqual(len(generator.prompts), 1)
+
+    async def test_allowance_follows_the_person_across_chats(self) -> None:
+        generator = _ImageGeneratorStub()
+        context = self._context(generator, limit=1)
+        private, group = _ImageMessage(), _ImageMessage()
+
+        await self._send(context, private)
+        await self._send(context, group, chat_id=-100200)
+
+        self.assertEqual(len(private.photos), 1)
+        self.assertEqual(group.replies, ["error_image_limit:en"])
+        self.assertEqual(len(generator.prompts), 1)
+
+    async def test_group_members_have_separate_allowances(self) -> None:
+        context = self._context(_ImageGeneratorStub(), limit=1)
+        first, second = _ImageMessage(), _ImageMessage()
+
+        await self._send(context, first, chat_id=-100200, user_id=11)
+        await self._send(context, second, chat_id=-100200, user_id=12)
+
+        self.assertEqual((len(first.photos), len(second.photos)), (1, 1))
+
+    async def test_anonymous_senders_share_the_allowance_of_their_chat(self) -> None:
+        context = self._context(_ImageGeneratorStub(), limit=1)
+        first, second, elsewhere = _ImageMessage(), _ImageMessage(), _ImageMessage()
+        anonymous = {"user_id": 1087968824, "sender_is_bot": True}
+
+        await self._send(context, first, chat_id=-100200, **anonymous)
+        await self._send(context, second, chat_id=-100200, **anonymous)
+        await self._send(context, elsewhere, chat_id=-100300, **anonymous)
+
+        self.assertEqual(len(first.photos), 1)
+        self.assertEqual(second.replies, ["error_image_limit:en"])
+        self.assertEqual(len(elsewhere.photos), 1)
+
+    async def test_exhausted_shared_budget_returns_the_attempt(self) -> None:
+        message = _ImageMessage()
+
+        await self._send(self._context(_ImageGeneratorStub(ImageError("limit"))), message)
+
+        self.assertEqual(message.replies, ["error_image_limit:en"])
+        self.assertTrue(self.limiter.reserve(self.USER_ID))
+
+    async def test_failed_requests_are_explained_and_spend_the_attempt(self) -> None:
+        cases: dict[str, Exception] = {
+            "error_image_filtered:en": ImageError("filtered"),
+            "error_image_unavailable:en": ImageError("unavailable", 502),
+        }
+        for reply, error in cases.items():
+            with self.subTest(reply=reply):
+                message = _ImageMessage()
+
+                await self._send(self._context(_ImageGeneratorStub(error)), message)
+
+                self.assertEqual(message.replies, [reply])
+                self.assertEqual(message.photos, [])
+                self.assertFalse(self.limiter.reserve(self.USER_ID))
+
+    async def test_unexpected_failure_is_reported_to_the_user(self) -> None:
+        message = _ImageMessage()
+
+        await self._send(self._context(_ImageGeneratorStub(RuntimeError("boom"))), message)
+
+        self.assertEqual(message.replies, ["error_image_unavailable:en"])
+
+    async def test_photo_refused_by_telegram_is_sent_as_a_file(self) -> None:
+        message = _ImageMessage(photo_fails=True)
+
+        await self._send(self._context(_ImageGeneratorStub()), message)
+
+        self.assertEqual(message.replies, [])
+        ((document, kwargs),) = message.documents
+        self.assertEqual(document.filename, "image.jpg")
+        self.assertEqual(kwargs, {"caption": "🎨 1.5s · image-model", "do_quote": False})
+
+    async def test_failed_status_indicator_does_not_lose_the_picture(self) -> None:
+        class _SlowGenerator(_ImageGeneratorStub):
+            async def generate(self, prompt: str) -> GeneratedImage:
+                await asyncio.sleep(0.01)  # lets the status indicator run and fail
+                return await super().generate(prompt)
+
+        class _NoChatActionBot(_Bot):
+            async def send_chat_action(self, *args: object, **kwargs: object) -> None:
+                raise RuntimeError("chat action refused")
+
+        context = self._context(_SlowGenerator())
+        context.bot = _NoChatActionBot()
+        message = _ImageMessage()
+
+        await self._send(context, message)
+
+        self.assertEqual(len(message.photos), 1)
+        self.assertEqual(message.replies, [])
+
+    async def test_requests_are_counted_only_while_they_run(self) -> None:
+        context = self._context(None, limit=5)
+        bot_data = context.application.bot_data
+        seen: list[object] = []
+
+        class _Observing(_ImageGeneratorStub):
+            async def generate(self, prompt: str) -> GeneratedImage:
+                seen.append(bot_data["image_tool_budget"].pending)
+                return await super().generate(prompt)
+
+        for generator in (_Observing(), _Observing(ImageError("unavailable", 502))):
+            budget = bot.ImageToolBudget(generator, self.limiter, asyncio.Semaphore(1))
+            bot_data["image_tool_budget"] = budget
+            await self._send(context, _ImageMessage())
+
+        self.assertEqual(seen, [1, 1])
+        self.assertEqual(bot_data["image_tool_budget"].pending, 0)
+
+    async def test_burst_beyond_the_queue_is_refused_without_waiting(self) -> None:
+        release = asyncio.Event()
+
+        class _Blocking(_ImageGeneratorStub):
+            async def generate(self, prompt: str) -> GeneratedImage:
+                await release.wait()
+                return await super().generate(prompt)
+
+        generator = _Blocking()
+        context = self._context(generator, limit=5)
+        messages = [_ImageMessage() for _ in range(3)]
+        with patch.object(bot, "_IMAGE_MAX_PENDING", 2):
+            tasks = [
+                asyncio.create_task(self._send(context, message, user_id=20 + index))
+                for index, message in enumerate(messages)
+            ]
+            await asyncio.sleep(0.01)
+            replies_while_blocked = [list(message.replies) for message in messages]
+            release.set()
+            await asyncio.gather(*tasks)
+
+        self.assertEqual(replies_while_blocked, [[], [], ["error_image_unavailable:en"]])
+        self.assertEqual([len(message.photos) for message in messages], [1, 1, 0])
+        self.assertEqual(len(generator.prompts), 2)
+        # The refused request did not spend the person's attempt.
+        self.assertEqual([self.limiter.reserve(22) for _ in range(6)], [True] * 5 + [False])
+
+    async def test_edited_command_does_not_generate_again(self) -> None:
+        generator = _ImageGeneratorStub()
+
+        await self._send(self._context(generator), None)
+
+        self.assertEqual(generator.prompts, [])
+        self.assertTrue(self.limiter.reserve(self.USER_ID))
+
+
+class _DrawProvider:
+    """A tool-capable provider that asks for one picture, then answers."""
+
+    supports_tools = True
+
+    def __init__(self) -> None:
+        self.requests: list[object] = []
+
+    @property
+    def model(self) -> ProviderModel:
+        return ProviderModel(provider="fake", name="draw-model", is_local=False)
+
+    async def chat(self, request: object) -> ChatResult:
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            return ChatResult(
+                text="",
+                model=self.model,
+                latency_ms=10,
+                tool_calls=(
+                    ToolCall(
+                        id="call-1",
+                        name="generate_image",
+                        arguments='{"prompt": "a red fox"}',
+                    ),
+                ),
+            )
+        return ChatResult(text="Готово.", model=self.model, latency_ms=20)
+
+
+class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_picture_the_model_draws_goes_to_the_chat_that_asked(self) -> None:
+        provider = _DrawProvider()
+        generator = _ImageGeneratorStub()
+        message = _ImageMessage()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": bot.ImageToolBudget(
+                        generator, DailyAttemptLimiter(5), asyncio.Semaphore(1)
+                    ),
+                }
+            ),
+        )
+        final: list[str] = []
+
+        async def capture_final(update_arg, text: str, **kwargs: object) -> None:
+            final.append(text)
+
+        with patch.object(bot, "send_rich", capture_final):
+            await bot.fast_reply_handler(update, context, "нарисуй лису")
+
+        self.assertEqual(generator.prompts, ["a red fox"])
+        ((picture, _),) = message.photos
+        self.assertEqual(picture.filename, "image.jpg")
+        self.assertEqual(len(final), 1)
+        self.assertIn("Готово.", final[0])
+        self.assertIn("🎨", final[0])
+
+    async def test_without_a_budget_the_model_is_never_offered_the_tool(self) -> None:
+        provider = _DrawProvider()
+        message = _ImageMessage()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": None,
+                }
+            ),
+        )
+
+        with patch.object(bot, "send_rich", lambda *args, **kwargs: asyncio.sleep(0)):
+            await bot.fast_reply_handler(update, context, "нарисуй лису")
+
+        self.assertEqual(message.photos, [])
+        self.assertEqual(provider.requests[0].tools, ())
+
+    async def test_an_attached_photo_is_never_answered_with_a_drawing(self) -> None:
+        provider = _DrawProvider()
+        generator = _ImageGeneratorStub()
+        message = _ImageMessage()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": bot.ImageToolBudget(
+                        generator, DailyAttemptLimiter(5), asyncio.Semaphore(1)
+                    ),
+                }
+            ),
+        )
+
+        with patch.object(bot, "send_rich", lambda *args, **kwargs: asyncio.sleep(0)):
+            await bot.fast_reply_handler(update, context, "что на фото?", images=("base64",))
+
+        self.assertEqual(generator.prompts, [])
 
 
 class _DocumentFile:

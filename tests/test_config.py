@@ -40,6 +40,63 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "DOCUMENT_LLM"):
             settings.validate()
 
+    def test_image_generation_is_off_by_default(self) -> None:
+        settings = Settings.from_env({})
+
+        settings.validate()
+
+        self.assertEqual(settings.image_models, ())
+
+    def test_image_models_are_tried_in_the_order_they_are_written(self) -> None:
+        settings = Settings.from_env(
+            {
+                "OMNIROUTER_API_KEY": "test-key",
+                "IMAGE_MODELS": " vendor/one , vendor/two,, ",
+            }
+        )
+
+        settings.validate()
+
+        self.assertEqual(settings.image_models, ("vendor/one", "vendor/two"))
+
+    def test_image_model_is_configured_with_its_limits(self) -> None:
+        settings = Settings.from_env(
+            {
+                "OMNIROUTER_API_KEY": "test-key",
+                "IMAGE_MODEL": " vendor/image-model ",
+                "IMAGE_TIMEOUT": "45",
+                "IMAGE_DAILY_LIMIT": "30",
+                "IMAGE_USER_DAILY_LIMIT": "3",
+            }
+        )
+
+        settings.validate()
+
+        self.assertEqual(settings.image_models, ("vendor/image-model",))
+        self.assertEqual(settings.image_timeout_seconds, 45.0)
+        self.assertEqual((settings.image_daily_limit, settings.image_user_daily_limit), (30, 3))
+
+    def test_image_model_requires_the_omnirouter_key(self) -> None:
+        settings = Settings.from_env({"IMAGE_MODEL": "vendor/image-model"})
+
+        with self.assertRaisesRegex(ConfigurationError, "IMAGE_MODEL requires OMNIROUTER_API_KEY"):
+            settings.validate()
+
+    def test_image_limits_and_timeout_are_validated(self) -> None:
+        base = {"OMNIROUTER_API_KEY": "test-key", "IMAGE_MODEL": "vendor/image-model"}
+        invalid = {
+            "IMAGE_TIMEOUT": "181",
+            "IMAGE_DAILY_LIMIT": "0",
+            "IMAGE_USER_DAILY_LIMIT": "0",
+            "IMAGE_SIZE": "big",
+        }
+        for name, value in invalid.items():
+            with self.subTest(name=name):
+                settings = Settings.from_env({**base, name: value})
+
+                with self.assertRaisesRegex(ConfigurationError, name):
+                    settings.validate()
+
     def test_omnirouter_requires_key_when_enabled(self) -> None:
         settings = Settings.from_env({"LLM_CLIENT": "omnirouter"})
 

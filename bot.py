@@ -70,6 +70,17 @@ from brainy_core.providers import (
     OllamaProvider,
     OpenAICompatibleRemoteProvider,
 )
+from brainy_core.image_tool import ImageReply, ImageToolAgent
+from brainy_core.images import (
+    REASON_FILTERED as IMAGE_REASON_FILTERED,
+    REASON_LIMIT as IMAGE_REASON_LIMIT,
+    REASON_UNAVAILABLE as IMAGE_REASON_UNAVAILABLE,
+    DailyAttemptLimiter,
+    GeneratedImage,
+    ImageError,
+    ImageGenerator,
+    clean_prompt as clean_image_prompt,
+)
 from brainy_core.documents import (
     MAX_FILE_BYTES,
     MAX_TEXT_CHARS,
@@ -711,11 +722,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------------------#
 #                         Request Handlers                                   #
 # ---------------------------------------------------------------------------#
-async def send_typing_periodically(bot, chat_id):
+async def send_typing_periodically(bot, chat_id, action=ChatAction.TYPING):
     try:
         while True:
             try:
-                await bot.send_chat_action(chat_id, ChatAction.TYPING)
+                await bot.send_chat_action(chat_id, action)
                 await asyncio.sleep(8)  # Send typing action every 8 seconds
             except (telegram.error.TimedOut, telegram.error.NetworkError) as e:
                 logger.warning(f"Failed to send typing action due to network error: {e}")
@@ -992,46 +1003,73 @@ async def fast_reply_handler(
                 provider = local_provider
         if provider is None:
             raise RuntimeError("Inference provider is not configured")
+        drawn: tuple[GeneratedImage, ...] = ()
         async with llm_semaphore:
             history = get_history(chat_id, _current_memory_budget(context))
-            request = build_fast_chat_request(
+            drawn_reply = await _image_tool_reply(
+                update,
+                context,
+                provider,
                 query,
                 lang,
-                persona=_current_persona(context),
                 history=history,
-                images=images,
-                documents=extracted,
+                # An attachment is the subject of the question, and a document
+                # answer needs the document path, so pictures stay out of both.
+                allow_images=not extracted and not images,
+                on_text=lambda text: _queue_latest_draft(draft_updates, strip_think(text) or ""),
             )
-            stream_chat = getattr(provider, "stream_chat", None)
-            if callable(stream_chat):
-                result = None
-                streamed_text = ""
-                async for event in stream_chat(request):
-                    if event.delta:
-                        streamed_text += event.delta
-                        visible_preview = strip_think(streamed_text)
-                        if visible_preview:
-                            _queue_latest_draft(draft_updates, visible_preview)
-                    elif event.result is not None:
-                        result = event.result
-                if result is None:
-                    raise RuntimeError("Inference stream ended without a final result")
+            if drawn_reply is not None:
+                final_answer = drawn_reply.text
+                drawn = drawn_reply.images
+                model_name = drawn_reply.model_name
+                model_provider = getattr(getattr(provider, "model", None), "provider", "")
+                latency_ms = drawn_reply.latency_ms
             else:
-                result = await provider.chat(request)
-            final_answer = result.text
-            logger.info(
-                "Fast reply completed provider=%s model=%s latency_ms=%.1f",
-                result.model.provider,
-                result.model.name,
-                result.latency_ms,
-            )
+                request = build_fast_chat_request(
+                    query,
+                    lang,
+                    persona=_current_persona(context),
+                    history=history,
+                    images=images,
+                    documents=extracted,
+                )
+                stream_chat = getattr(provider, "stream_chat", None)
+                if callable(stream_chat):
+                    result = None
+                    streamed_text = ""
+                    async for event in stream_chat(request):
+                        if event.delta:
+                            streamed_text += event.delta
+                            visible_preview = strip_think(streamed_text)
+                            if visible_preview:
+                                _queue_latest_draft(draft_updates, visible_preview)
+                        elif event.result is not None:
+                            result = event.result
+                    if result is None:
+                        raise RuntimeError("Inference stream ended without a final result")
+                else:
+                    result = await provider.chat(request)
+                final_answer = result.text
+                model_name = result.model.name
+                model_provider = result.model.provider
+                latency_ms = result.latency_ms
+                logger.info(
+                    "Fast reply completed provider=%s model=%s latency_ms=%.1f",
+                    result.model.provider,
+                    result.model.name,
+                    result.latency_ms,
+                )
 
         final_answer = re.sub(r"<think>.*?</think>", "", final_answer, flags=re.S | re.I).strip()
 
-        if not final_answer:
+        if not final_answer and not drawn:
             await update.message.reply_text(translator.get_string("error_fast_reply_empty", lang))
             return
 
+        for image in drawn:
+            await _send_drawn_image(update, image, lang)
+        if not final_answer:
+            return
         await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
 
         # Document text stays out of the in-memory history: it is far larger than
@@ -1045,9 +1083,9 @@ async def fast_reply_handler(
         latency_badge = _reply_footer(
             context,
             lang,
-            icon="⚡",
-            seconds=result.latency_ms / 1000,
-            model_name=result.model.name,
+            icon="🎨" if drawn else "⚡",
+            seconds=latency_ms / 1000,
+            model_name=model_name,
         )
 
         feedback_keyboard = None
@@ -1056,9 +1094,9 @@ async def fast_reply_handler(
             feedback_store.put(
                 request_id,
                 FeedbackEntry(
-                    provider=result.model.provider,
-                    model=result.model.name,
-                    latency_ms=result.latency_ms,
+                    provider=model_provider,
+                    model=model_name,
+                    latency_ms=latency_ms,
                     lang=lang,
                     route=_current_route_intent(context).value,
                 ),
@@ -1078,7 +1116,7 @@ async def fast_reply_handler(
         logger.warning("Fast reply provider failure code=%s", exc.code.value)
         await update.message.reply_text(translator.get_string("error_generic", lang))
     except Exception as exc:
-        logger.error("Fast reply failed type=%s", type(exc).__name__)
+        logger.error("Fast reply failed type=%s", type(exc).__name__, exc_info=True)
         await update.message.reply_text(translator.get_string("error_generic", lang))
     finally:
         if not draft_task.done():
@@ -1899,6 +1937,182 @@ async def process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------------------#
 
 
+_IMAGE_CONCURRENCY = 2
+# Running plus waiting. Beyond this a request is refused at once: behind a slow
+# backend the queue would otherwise grow to many minutes of waiting.
+_IMAGE_MAX_PENDING = 6
+_IMAGE_ERROR_KEYS = {
+    IMAGE_REASON_FILTERED: "error_image_filtered",
+    IMAGE_REASON_LIMIT: "error_image_limit",
+    IMAGE_REASON_UNAVAILABLE: "error_image_unavailable",
+}
+
+
+class ImageToolBudget:
+    """The allowance and the queue in front of pictures the model asks for.
+
+    Both entry points - the /image command and the generate_image tool - spend
+    the same daily units, share the same concurrency limit and must never send an
+    upstream request that the allowance does not cover.
+    """
+
+    def __init__(
+        self,
+        generator: ImageGenerator,
+        limiter: DailyAttemptLimiter,
+        semaphore: asyncio.Semaphore,
+    ) -> None:
+        self.generator = generator
+        self.limiter = limiter
+        self.pending = 0
+        self._semaphore = semaphore
+
+    async def generate(self, limit_key: int, prompt: str) -> GeneratedImage:
+        if self.pending >= _IMAGE_MAX_PENDING:
+            raise ImageError(IMAGE_REASON_UNAVAILABLE)
+        if not self.limiter.reserve(limit_key):
+            raise ImageError(IMAGE_REASON_LIMIT)
+        self.pending += 1
+        try:
+            async with self._semaphore:
+                return await self.generator.generate(prompt)
+        except ImageError as exc:
+            if exc.reason == IMAGE_REASON_LIMIT:
+                # The shared daily budget was empty: nothing reached the backend.
+                self.limiter.release(limit_key)
+            raise
+        finally:
+            self.pending -= 1
+
+
+def _image_limit_key(update: Update) -> int:
+    """Whose allowance this is: the person, or the chat for an anonymous admin."""
+
+    user = update.effective_user
+    return user.id if user is not None and not user.is_bot else update.effective_chat.id
+
+
+async def _image_tool_reply(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    provider,
+    query: str,
+    lang: str,
+    *,
+    history,
+    allow_images: bool,
+    on_text,
+) -> ImageReply | None:
+    """Let the model decide whether to draw; ``None`` means answer without it.
+
+    A provider failure here is not fatal: the caller answers through the ordinary
+    path, so a model that cannot do tools never costs the user a reply.
+    """
+
+    budget = context.application.bot_data.get("image_tool_budget")
+    if budget is None or not getattr(provider, "supports_tools", False):
+        return None
+    limit_key = _image_limit_key(update)
+    chat_id = update.effective_chat.id
+
+    def show_progress() -> None:
+        # Cosmetic: a lost status indicator must not cost the picture.
+        task = asyncio.create_task(context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO))
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+
+    agent = ImageToolAgent(provider, lambda prompt: budget.generate(limit_key, prompt))
+    try:
+        return await agent.run(
+            query,
+            lang,
+            persona=_current_persona(context),
+            history=history,
+            allow_images=allow_images,
+            on_progress=show_progress,
+            on_text=on_text,
+        )
+    except ProviderError as exc:
+        logger.warning(
+            "Image tool reply failed code=%s; answering without the tool", exc.code.value
+        )
+        return None
+
+
+async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) -> None:
+    """Send one picture to the chat that asked for it, never anywhere else."""
+
+    message = getattr(update, "effective_message", None) or update.message
+    if message is None:
+        return
+    caption = f"🎨 {image.latency_ms / 1000:.1f}s · {_short_model_name(image.model)}"
+    picture = InputFile(io.BytesIO(image.data), filename=f"image.{image.extension}")
+    try:
+        await _send_with_retry(lambda: message.reply_photo(picture, caption=caption))
+    except BadRequest:
+        await _send_with_retry(
+            lambda: message.reply_document(picture, caption=caption, do_quote=False)
+        )
+
+
+async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/image <description>: generate one picture and send it as a photo."""
+
+    message = update.message
+    if message is None:
+        # The command handler also fires for an edited message; an edit must not
+        # generate, and spend quota on, a second picture.
+        return
+    chat_id = update.effective_chat.id
+    await _ensure_settings_loaded(context, chat_id)
+    if "language" not in context.chat_data:
+        await start(update, context)
+        return
+
+    lang = context.chat_data.get("language", "en")
+    bot_data = context.application.bot_data
+    translator = bot_data["translator"]
+    budget = bot_data["image_tool_budget"]
+    prompt = clean_image_prompt(" ".join(context.args or []))
+    if not prompt:
+        await message.reply_text(translator.get_string("image_usage", lang))
+        return
+    # The allowance follows the person, not the chat: otherwise adding the bot to
+    # more groups multiplies it. Anonymous senders share the allowance of the chat.
+    limit_key = _image_limit_key(update)
+    action_task = asyncio.create_task(
+        send_typing_periodically(context.bot, chat_id, ChatAction.UPLOAD_PHOTO)
+    )
+    try:
+        image = await budget.generate(limit_key, prompt)
+    except ImageError as exc:
+        logger.info("Image failed chat=%s reason=%s code=%s", chat_id, exc.reason, exc.status)
+        await message.reply_text(translator.get_string(_IMAGE_ERROR_KEYS[exc.reason], lang))
+        return
+    except Exception as exc:
+        logger.error("Image failed chat=%s type=%s", chat_id, type(exc).__name__)
+        await message.reply_text(translator.get_string("error_image_unavailable", lang))
+        return
+    finally:
+        # The status indicator is cosmetic: whatever happened to it (cancelled
+        # before its first step, or a Telegram error) must not lose the picture.
+        action_task.cancel()
+        await asyncio.gather(action_task, return_exceptions=True)
+
+    caption = f"🎨 {image.latency_ms / 1000:.1f}s · {_short_model_name(image.model)}"
+    picture = InputFile(io.BytesIO(image.data), filename=f"image.{image.extension}")
+    try:
+        await _send_with_retry(lambda: message.reply_photo(picture, caption=caption))
+    except BadRequest as exc:
+        # Telegram refuses some valid files as photos (format, dimensions), and in a
+        # group the command may have been deleted meanwhile: send a file that does
+        # not quote it, so a picture that already cost quota is not lost.
+        logger.warning("Photo send failed type=%s; sending as a file", type(exc).__name__)
+        await _send_with_retry(
+            lambda: message.reply_document(picture, caption=caption, do_quote=False)
+        )
+    logger.info("Image sent chat=%s latency_ms=%.0f", chat_id, image.latency_ms)
+
+
 def _register_handlers(application) -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("settings", settings))
@@ -1912,6 +2126,9 @@ def _register_handlers(application) -> None:
     application.add_handler(
         MessageHandler(filters.Document.ALL, handle_document_message, block=False)
     )
+    if application.bot_data.get("image_generator") is not None:
+        # Same reason: one picture takes from ten seconds to the request timeout.
+        application.add_handler(CommandHandler("image", image_command, block=False))
 
 
 async def _best_effort_cleanup(label: str, operation) -> None:
@@ -2054,6 +2271,34 @@ async def main_async() -> None:
     application.bot_data["web_agent"] = web_agent
     logger.info("Web agent enabled=%s", web_agent is not None)
 
+    image_generator = None
+    image_budget = None
+    if config.SETTINGS.image_models:
+        image_generator = ImageGenerator(
+            base_url=config.SETTINGS.omnirouter_base_url,
+            api_key=config.SETTINGS.omnirouter_api_key or "",
+            models=config.SETTINGS.image_models,
+            budget=DailyRequestBudget(
+                Path("~/.local/state/brainy/image_budget.json").expanduser(),
+                provider="image",
+                limit=config.SETTINGS.image_daily_limit,
+            ),
+            timeout_seconds=config.SETTINGS.image_timeout_seconds,
+            size=config.SETTINGS.image_size,
+        )
+        image_budget = ImageToolBudget(
+            image_generator,
+            DailyAttemptLimiter(config.SETTINGS.image_user_daily_limit),
+            asyncio.Semaphore(_IMAGE_CONCURRENCY),
+        )
+    application.bot_data["image_generator"] = image_generator
+    application.bot_data["image_tool_budget"] = image_budget
+    logger.info(
+        "Image generation enabled=%s models=%s",
+        image_generator is not None,
+        ",".join(config.SETTINGS.image_models),
+    )
+
     _register_handlers(application)
 
     workers = [
@@ -2068,13 +2313,14 @@ async def main_async() -> None:
         # Populate Telegram's "/" command menu. Best-effort: the bot works
         # without it, so a transient API failure must not block startup.
         try:
-            await application.bot.set_my_commands(
-                [
-                    BotCommand("new", "New chat — clear the context"),
-                    BotCommand("settings", "Web, language, persona, memory"),
-                    BotCommand("start", "Restart the bot"),
-                ]
-            )
+            commands = [
+                BotCommand("new", "New chat — clear the context"),
+                BotCommand("settings", "Web, language, persona, memory"),
+                BotCommand("start", "Restart the bot"),
+            ]
+            if image_generator is not None:
+                commands.insert(1, BotCommand("image", "Picture from a description"))
+            await application.bot.set_my_commands(commands)
         except telegram.error.TelegramError as exc:
             logger.warning("set_my_commands failed type=%s", type(exc).__name__)
         await application.start()
@@ -2113,6 +2359,8 @@ async def main_async() -> None:
             await _best_effort_cleanup("application.stop", application.stop)
         if inference_provider is not None:
             await _best_effort_cleanup("provider.close", inference_provider.aclose)
+        if image_generator is not None:
+            await _best_effort_cleanup("image_generator.close", image_generator.aclose)
         if search_provider is not None:
             await _best_effort_cleanup("search_provider.close", search_provider.aclose)
         if search_client is not None:

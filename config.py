@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -20,6 +21,15 @@ def _env_bool(value: str | None, *, default: bool = False) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     raise ConfigurationError(f"Invalid boolean value: {value!r}")
+
+
+def _env_list(value: str | None) -> tuple[str, ...]:
+    """Split a comma- or whitespace-separated setting, dropping empty entries."""
+
+    if not value:
+        return ()
+    parts = [part.strip() for part in value.replace("\n", ",").split(",")]
+    return tuple(part for part in parts if part)
 
 
 def _env_float(value: str | None, *, default: float, name: str) -> float:
@@ -61,6 +71,11 @@ class Settings:
     ollama_timeout_seconds: float
     ollama_context_tokens: int
     document_llm: str
+    image_models: tuple[str, ...]
+    image_timeout_seconds: float
+    image_size: str
+    image_daily_limit: int
+    image_user_daily_limit: int
     whisper_model: str
     whisper_backend: str
     whisper_cpp_executable: str
@@ -122,6 +137,23 @@ class Settings:
             # messages, which gives the full text budget and better answers.
             # "local" keeps the text on the machine and answers with the local model.
             document_llm=source.get("DOCUMENT_LLM", "chat").strip().lower(),
+            # Empty keeps image generation off. The value is a comma-separated
+            # list of image model ids the OmniRouter key may call, tried in order;
+            # the code never branches on their names.
+            image_models=_env_list(source.get("IMAGE_MODELS") or source.get("IMAGE_MODEL", "")),
+            # Empty lets each backend use its own default size.
+            image_size=source.get("IMAGE_SIZE", "").strip(),
+            image_timeout_seconds=_env_float(
+                source.get("IMAGE_TIMEOUT"), default=90.0, name="IMAGE_TIMEOUT"
+            ),
+            image_daily_limit=_env_int(
+                source.get("IMAGE_DAILY_LIMIT"), default=200, name="IMAGE_DAILY_LIMIT"
+            ),
+            image_user_daily_limit=_env_int(
+                source.get("IMAGE_USER_DAILY_LIMIT"),
+                default=5,
+                name="IMAGE_USER_DAILY_LIMIT",
+            ),
             whisper_model=source.get("WHISPER_MODEL", "base").strip(),
             # The deployed Mac mini has a locally managed whisper.cpp large-v3 model.
             # Keep the Python implementation as an explicit development override so a
@@ -212,6 +244,23 @@ class Settings:
             errors.append("OLLAMA_CONTEXT_TOKENS must be between 1 and 65536")
         if self.document_llm not in {"local", "chat"}:
             errors.append("DOCUMENT_LLM must be 'local' or 'chat'")
+        if self.image_models:
+            if not self.omnirouter_api_key:
+                errors.append("IMAGE_MODEL requires OMNIROUTER_API_KEY")
+            if not (
+                self.omnirouter_base_url.startswith("https://")
+                or self.omnirouter_base_url.startswith("http://127.0.0.1:")
+                or self.omnirouter_base_url.startswith("http://localhost:")
+            ):
+                errors.append("IMAGE_MODEL requires an HTTPS or loopback OMNIROUTER_BASE_URL")
+            if not 0 < self.image_timeout_seconds <= 180:
+                errors.append("IMAGE_TIMEOUT must be between 0 and 180 seconds")
+            if self.image_size and not re.fullmatch(r"\d{2,5}x\d{2,5}", self.image_size):
+                errors.append("IMAGE_SIZE must look like 1024x1024")
+            if self.image_daily_limit < 1:
+                errors.append("IMAGE_DAILY_LIMIT must be positive")
+            if self.image_user_daily_limit < 1:
+                errors.append("IMAGE_USER_DAILY_LIMIT must be positive")
         if not self.whisper_model.strip():
             errors.append("WHISPER_MODEL must be non-empty")
         if not self.user_settings_path.strip():

@@ -83,6 +83,10 @@ EXPECTED_KEYS = {
     "memory_large",
     "memory_invalid",
     "memory_set",
+    "image_usage",
+    "error_image_unavailable",
+    "error_image_filtered",
+    "error_image_limit",
 }
 EXPECTED_CONTENT_LANGUAGES = {"de", "en", "es", "id", "pt", "ru", "tr"}
 EXPECTED_CONTENT_KEYS = {
