@@ -831,8 +831,21 @@ def _sheet_rows(blocks: Sequence[Block], bold: set[int] | None = None) -> list[l
     return [row[:MAX_XLSX_COLUMNS] for row in rows[:MAX_XLSX_ROWS]]
 
 
+_GROUPED_NUMBER = re.compile(r"[-+]?\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+(?:[.,]\d+)?")
+_PLAIN_NUMBER = re.compile(r"[-+]?\d{1,15}(?:[.,]\d+)?")
+
+
 def _is_number(value: str) -> bool:
-    return bool(re.fullmatch(r"[-+]?\d{1,15}([.,]\d+)?", value.replace("\u00a0", "").strip()))
+    """ "391", "-2,5", "12 600 000": a value that belongs right-aligned, as a number."""
+
+    value = value.strip()
+    return bool(_PLAIN_NUMBER.fullmatch(value) or _GROUPED_NUMBER.fullmatch(value))
+
+
+def _number_value(value: str) -> str:
+    """The xlsx form of a number cell: no group spaces, a dot for decimals."""
+
+    return re.sub(r"[ \u00a0\u202f\u2009]", "", value.strip()).replace(",", ".")
 
 
 def _column_name(index: int) -> str:
@@ -866,7 +879,7 @@ def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
             # table object: style 1 is the bold cell format from styles.xml.
             style = ' s="1"' if number - 1 in bold_rows else ""
             if number - 1 not in bold_rows and _is_number(value):
-                numeric = value.replace(",", ".").replace("\u00a0", "")
+                numeric = _number_value(value)
                 cells.append(f'<c r="{_column_name(column)}{number}"{style}><v>{numeric}</v></c>')
             else:
                 cells.append(

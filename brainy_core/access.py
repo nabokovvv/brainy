@@ -46,7 +46,7 @@ _PREFIXED = re.compile(r"^\s*BRN[\s\-_]*(?:[0-9A-Za-z][\s\-_]*){16}$", re.IGNORE
 def normalize_code(text: str | None) -> str | None:
     """The 16 code characters, or ``None`` when the text cannot be a code."""
 
-    compact = _SEPARATORS.sub("", text or "").upper()
+    compact = _SEPARATORS.sub("", (text or "").translate(_CYRILLIC)).upper()
     if len(compact) == len(CODE_PREFIX) + CODE_LENGTH and compact.startswith(CODE_PREFIX):
         compact = compact[len(CODE_PREFIX) :]
     compact = compact.translate(_LOOKALIKES)
@@ -65,22 +65,34 @@ def looks_like_code(text: str | None) -> bool:
     return bool(_PREFIXED.match(text or "")) and normalize_code(text) is not None
 
 
+# Four groups of four after the prefix, with any spacing around the separators:
+# "BRN-AB12-CD34-EF56-GH78", "brn ab12cd34 ef56gh78", "BRN - AB12 - ...".
 _EMBEDDED = re.compile(
-    r"(?<![0-9A-Za-z])BRN[\s\-_]*(?:[0-9A-Za-z][\s\-_]?){16}(?![0-9A-Za-z])", re.IGNORECASE
+    r"(?<![0-9A-Za-z])BRN(?:[\s\-_]*[0-9A-Za-z]{4}){4}(?![0-9A-Za-z])", re.IGNORECASE
 )
-# "вот мой код BRN-..." is a code message; a long text that quotes a code is not.
-MAX_CODE_MESSAGE_CHARS = 120
+# Letters a phone keyboard swaps in: Cyrillic А, В, Е, К, М, Н, О, Р, С, Т, Х.
+_CYRILLIC = str.maketrans("АВЕКМНОРСТХавекмнорстх", "ABEKMHOPCTXabekmhopctx")
+# A buyer may paste the whole receipt; more than this is not a list of codes.
+MAX_CODES_PER_MESSAGE = 5
 
 
-def find_code(text: str | None) -> str | None:
-    """The one code in a short message, e.g. "my code: BRN-AB12-...", else ``None``."""
+def find_codes(text: str | None) -> list[str]:
+    """Every code in a message, e.g. "my code: BRN-AB12-...", as normalized codes.
 
-    if not text or len(text) > MAX_CODE_MESSAGE_CHARS:
-        return None
-    found = [match.group(0) for match in _EMBEDDED.finditer(text)]
-    if len(found) != 1 or normalize_code(found[0]) is None:
-        return None
-    return found[0]
+    A message with a code in it is a credential, whatever else it says: the bot
+    redeems it and never forwards it to a model.
+    """
+
+    found: list[str] = []
+    for match in _EMBEDDED.finditer((text or "").translate(_CYRILLIC)):
+        code = normalize_code(match.group(0))
+        if code is not None and code not in found:
+            found.append(code)
+    return found
+
+
+def contains_code(text: str | None) -> bool:
+    return bool(_EMBEDDED.search((text or "").translate(_CYRILLIC)))
 
 
 def generate_code() -> str:

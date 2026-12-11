@@ -8,6 +8,7 @@ import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1752,6 +1753,27 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         await bot.handle_document_message(self._update(message), context)
         return message, queue
 
+    async def test_a_code_in_a_document_caption_is_redeemed_and_the_file_not_read(self) -> None:
+        import tempfile
+
+        from brainy_core.access import AccessStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccessStore(f"{tmp}/access.sqlite3")
+            try:
+                (code,) = store.create_codes(30)
+                access = _AccessStoreStub(store)
+                context = self._context(_CapturingProvider())
+                context.application.bot_data["access_store"] = access
+                context.bot.sent = []
+                message, queue = await self._send_document(
+                    context, _Document(b"%PDF-1.4 fake"), caption=f"мой код {code}"
+                )
+                self.assertEqual(len(access.redeemed), 1)
+                self.assertEqual(queue.qsize(), 0)
+            finally:
+                store.close()
+
     @staticmethod
     def _extracted(name: str = "report.pdf", text: str = "Квартальная выручка 1250."):
         from brainy_core.documents import ExtractedDocument
@@ -2041,6 +2063,27 @@ class _TextMessage(_Message):
         self.caption = None
 
 
+class _CaptionedPhoto(_Message):
+    """A photo message whose download succeeds, with a caption."""
+
+    def __init__(self, caption: str) -> None:
+        super().__init__()
+        self.text = None
+        self.caption = caption
+
+        class _File:
+            async def download_to_memory(self, buffer) -> None:
+                buffer.write(b"\x89PNG fake")
+
+        class _Size:
+            file_size = 10
+
+            async def get_file(self):
+                return _File()
+
+        self.photo = [_Size()]
+
+
 class AccessGateTests(unittest.IsolatedAsyncioTestCase):
     CHAT_ID = 9001
 
@@ -2158,7 +2201,7 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
         context = self._context()
         await bot.handle_message(self._update(_TextMessage(code)), context)
 
-        self.assertEqual(self.access.redeemed, [code])
+        self.assertEqual(self.access.redeemed, [bot.normalize_code(code)])
         self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
         self.assertEqual(context.job_queue.calls, [])
         self.assertTrue(bot._has_full_access(context))
@@ -2198,9 +2241,106 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
         context = self._context()
         await bot.handle_message(self._update(_TextMessage(f"вот мой код {code}")), context)
 
-        self.assertEqual(self.access.redeemed, [code])
+        self.assertEqual(self.access.redeemed, [bot.normalize_code(code)])
         self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
         self.assertTrue(bot._has_full_access(context))
+
+    async def test_two_codes_in_one_message_are_both_redeemed_and_never_forwarded(self) -> None:
+        first, second = self.store.create_codes(30, count=2)
+        context = self._context()
+        await bot.handle_message(self._update(_TextMessage(f"{first}\n{second}")), context)
+
+        self.assertEqual(
+            [bot.normalize_code(c) for c in self.access.redeemed],
+            [bot.normalize_code(first), bot.normalize_code(second)],
+        )
+        self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+
+    async def test_a_code_typed_with_spaces_or_cyrillic_letters_is_not_forwarded(self) -> None:
+        (code,) = self.store.create_codes(30)
+        spaced = " - ".join(code.split("-"))
+        # Swap Latin letters for their Cyrillic twins, as a phone keyboard does.
+        cyrillic = code.translate(str.maketrans("ABCEHKMOPTX", "АВСЕНКМОРТХ"))
+        for text in (spaced, f"мой код {cyrillic}"):
+            with self.subTest(text=text):
+                context = self._context()
+                await bot.handle_message(self._update(_TextMessage(text)), context)
+                self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+        self.assertEqual(len(self.access.redeemed), 2)
+        self.assertTrue(
+            all(bot.normalize_code(c) == bot.normalize_code(code) for c in self.access.redeemed)
+        )
+
+    async def test_a_code_in_a_photo_caption_is_redeemed_and_the_photo_not_sent_on(self) -> None:
+        (code,) = self.store.create_codes(30)
+        queue = StablePriorityQueue(maxsize=4)
+        context = self._context(request_queue=queue)
+        message = _CaptionedPhoto(f"мой код {code}")
+        await bot.handle_photo_message(self._update(message), context)
+
+        self.assertEqual(len(self.access.redeemed), 1)
+        self.assertEqual(queue.qsize(), 0)
+        self.assertTrue(bot._has_full_access(context))
+
+    async def test_a_code_read_aloud_is_redeemed_and_not_echoed_or_forwarded(self) -> None:
+        (code,) = self.store.create_codes(30)
+
+        class _Transcriber:
+            async def transcribe(self, path: str, *, language: str) -> str:
+                return f"мой код {code}"
+
+        context = self._context(whisper_transcriber=_Transcriber())
+        update = self._update(_Message(_Voice()))
+        await bot.handle_voice_message(update, context)
+
+        self.assertEqual(len(self.access.redeemed), 1)
+        self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+        echoed = [args for args, _ in context.bot.sent if len(args) > 1 and code in str(args[1])]
+        self.assertEqual(echoed, [])
+
+    async def test_a_web_request_queued_before_access_ended_is_answered_offline(self) -> None:
+        queue = StablePriorityQueue(maxsize=1)
+        context = self._context(
+            chat_data={"language": "ru", "paid_until": 1.0},
+            llm_semaphore=asyncio.Semaphore(1),
+        )
+        local = asyncio.Event()
+        web: list[str] = []
+        await queue.put(
+            1,
+            bot.Request(
+                self._update(_TextMessage("news?")),
+                context,
+                self.CHAT_ID,
+                "news?",
+                "ru",
+                RouteIntent.WEB,
+            ),
+        )
+
+        async def fake_web(update, context, query, *, language) -> None:
+            web.append(query)
+
+        async def fake_local(update, context, query, **kwargs) -> None:
+            local.set()
+
+        async def fake_typing(bot_instance, chat_id) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(bot, "agentic_web_reply_handler", fake_web),
+            patch.object(bot, "fast_reply_handler", fake_local),
+            patch.object(bot, "send_typing_periodically", fake_typing),
+        ):
+            task = asyncio.create_task(
+                bot.worker("test", queue, {"translator": _Translator(), "chat_locks": {}})
+            )
+            await asyncio.wait_for(local.wait(), timeout=1)
+            await asyncio.wait_for(queue.join(), timeout=1)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(web, [])
 
     async def test_a_returning_chat_without_access_is_shown_the_way_in(self) -> None:
         context = self._context(chat_data={"language": "ru"})
@@ -2330,3 +2470,44 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
                 bot._register_handlers(application)
             callbacks = {handler.args[-1] for handler in added}
             self.assertEqual(bot.code_command in callbacks, gate)
+
+
+class MemoryChoiceWithRealStringsTests(unittest.IsolatedAsyncioTestCase):
+    """Real translations: a label with a placeholder must be filled everywhere."""
+
+    CHAT_ID = 4242
+
+    async def test_picking_a_memory_step_confirms_and_redraws_in_every_language(self) -> None:
+        from localization import Translator
+
+        translator = Translator(str(Path(__file__).resolve().parents[1] / "translations.json"))
+        for lang in translator.supported_languages:
+            for budget in (0, 10_000, 50_000, 150_000):
+                with self.subTest(lang=lang, budget=budget):
+                    answers: list[dict] = []
+                    edits: list[dict] = []
+                    query = _CallbackQuery(f"{bot.ACTION_SET_MEMORY}_{budget}")
+
+                    async def answer(_a=answers, **kwargs: object) -> None:
+                        _a.append(kwargs)
+
+                    async def edit(_e=edits, **kwargs: object) -> None:
+                        _e.append(kwargs)
+
+                    query.answer = answer
+                    query.edit_message_text = edit
+                    context = SimpleNamespace(
+                        chat_data={"language": lang, "memory_budget": 10_000},
+                        application=SimpleNamespace(
+                            bot_data={"translator": translator, "settings_repo": None}
+                        ),
+                        bot=SimpleNamespace(),
+                    )
+                    update = SimpleNamespace(
+                        callback_query=query, effective_chat=SimpleNamespace(id=self.CHAT_ID)
+                    )
+                    await bot.button(update, context)
+
+                    self.assertEqual(context.chat_data["memory_budget"], budget)
+                    self.assertNotIn("{", answers[-1]["text"])
+                    self.assertTrue(edits, "the settings hub was not redrawn")

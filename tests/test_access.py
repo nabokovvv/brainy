@@ -58,16 +58,33 @@ class CodeShapeTests(unittest.TestCase):
         self.assertFalse(looks_like_code("ABCDEFGHJKMNPQRS"))
         self.assertFalse(looks_like_code("my code is BRN-AB12-CD34-EF56-GH78 thanks"))
 
-    def test_a_code_inside_a_short_message_is_found(self) -> None:
-        from brainy_core.access import find_code
+    def test_every_code_in_a_message_is_found_however_it_is_typed(self) -> None:
+        from brainy_core.access import contains_code, find_codes
 
         code = "BRN-AB12-CD34-EF56-GH78"
-        for text in (f"вот мой код {code}", f"{code} спасибо", f"код: {code.lower()}"):
+        variants = (
+            f"вот мой код {code}",
+            f"{code} спасибо",
+            f"код: {code.lower()}",
+            "BRN - AB12 - CD34 - EF56 - GH78",
+            "brn ab12cd34 ef56gh78",
+            "BRN-АВ12-СD34-ЕF56-GН78",  # Cyrillic А, В, С, Е, Н
+            "x" * 500 + " " + code,  # a long text that quotes a code is still a credential
+        )
+        for text in variants:
+            with self.subTest(text=text[-40:]):
+                self.assertEqual(find_codes(text), [normalize_code(code)])
+                self.assertTrue(contains_code(text))
+        other = "BRN-ZZ12-CD34-EF56-GH78"
+        self.assertEqual(len(find_codes(f"{code}\n{other}\n{code}")), 2)
+        for text in (
+            "расскажи, что такое BRN и зачем он нужен",
+            "BRNO is a city",
+            "ABCDEFGHJKMNPQRS",
+        ):
             with self.subTest(text=text):
-                self.assertEqual(normalize_code(find_code(text)), normalize_code(code))
-        self.assertIsNone(find_code("расскажи, что такое BRN и зачем он нужен"))
-        self.assertIsNone(find_code(f"{code} и ещё {code.replace('A', 'B')}"))
-        self.assertIsNone(find_code("x" * 200 + code))
+                self.assertEqual(find_codes(text), [])
+                self.assertFalse(contains_code(text))
 
     def test_codes_are_random_enough_to_never_collide_in_a_batch(self) -> None:
         self.assertEqual(len({generate_code() for _ in range(2000)}), 2000)

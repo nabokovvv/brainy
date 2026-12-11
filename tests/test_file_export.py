@@ -296,6 +296,13 @@ class XlsxTests(unittest.TestCase):
         self.assertEqual(sheet["B2"].value, 1250)
         self.assertIsInstance(sheet["B2"].value, int)
 
+    def test_a_number_grouped_with_spaces_is_written_as_a_number(self) -> None:
+        import openpyxl
+
+        payload = export_file("x.xlsx", "| город | люди |\n|---|---|\n| Москва | 12 600 000 |\n")
+        sheet = openpyxl.load_workbook(io.BytesIO(payload.data)).active
+        self.assertEqual(sheet["B2"].value, 12600000)
+
     def test_one_column_of_prose_is_still_a_spreadsheet(self) -> None:
         payload = render_xlsx(parse_blocks("первая строка\n\nвторая строка\n"), "t")
         self.assertTrue(payload.startswith(b"PK"))
@@ -393,6 +400,18 @@ class TypographyTests(unittest.TestCase):
         self.assertIn("Город", values)
         self.assertNotIn("Москва", values)
         self.assertNotIn("Текст с жирным.", values)
+
+    def test_numbers_grouped_with_spaces_are_numbers(self) -> None:
+        from brainy_core.file_export import _is_number, _number_value
+
+        for value in ("12 600 000", "5\u00a0500\u00a0000", "1 650 000,5", "-3 000", "391", "2,5"):
+            with self.subTest(value=value):
+                self.assertTrue(_is_number(value))
+        for value in ("12 60 000", "1 2", "Москва", "2026-12-11", "1 650 000 руб"):
+            with self.subTest(value=value):
+                self.assertFalse(_is_number(value))
+        self.assertEqual(_number_value("12 600 000"), "12600000")
+        self.assertEqual(_number_value("1 650 000,5"), "1650000.5")
 
     def test_xlsx_header_row_stays_text_even_if_it_looks_numeric(self) -> None:
         import openpyxl

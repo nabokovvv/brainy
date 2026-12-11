@@ -118,7 +118,9 @@ from brainy_core.access import (
     AccessStore,
     AsyncAccessStore,
     AttemptLimiter,
-    find_code,
+    MAX_CODES_PER_MESSAGE,
+    contains_code,
+    find_codes,
     normalize_code,
 )
 from utils import strip_think
@@ -390,6 +392,14 @@ def _reserved_chars(query: str, documents, images: tuple[str, ...]) -> int:
     return len(query) + document_chars + 3_000 * len(images)
 
 
+def _memory_label(translator, budget: int, lang: str) -> str:
+    """Memory label with its size filled in, e.g. "🐇 ~10k символов"."""
+
+    return translator.get_string(
+        BUDGET_LABEL_KEY[budget], lang, value=(_MEMORY_SHORT.get(budget) or "").lstrip("~")
+    )
+
+
 def get_memory_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> InlineKeyboardMarkup:
     translator = context.application.bot_data["translator"]
     current = _current_memory_budget(context)
@@ -398,11 +408,7 @@ def get_memory_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inline
             InlineKeyboardButton(
                 ("✓ " if budget == current else "")
                 + ("🔒 " if _memory_step_locked(context, budget) else "")
-                + translator.get_string(
-                    BUDGET_LABEL_KEY[budget],
-                    lang,
-                    value=(_MEMORY_SHORT.get(budget) or "").lstrip("~"),
-                ),
+                + _memory_label(translator, budget, lang),
                 callback_data=f"{ACTION_SET_MEMORY}_{budget}",
             )
         ]
@@ -678,6 +684,30 @@ async def _ask_for_code(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: 
     )
 
 
+async def _intercept_codes(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str | None, *, prompt: bool = True
+) -> bool:
+    """Redeem the codes in a message, a caption or a transcript; True if it held any.
+
+    Such a message never reaches the model: a code is a credential. ``prompt``
+    is off for captions and transcripts - only a typed reply answers the
+    "enter code" prompt.
+    """
+
+    if not text or not _access_gate_on(context):
+        return False
+    if prompt:
+        if not _is_code_message(context, text):
+            return False
+    elif not contains_code(text):
+        return False
+    lang = context.chat_data.get("language", "en")
+    codes = find_codes(text)[:MAX_CODES_PER_MESSAGE]
+    for code in codes or [text]:
+        await _redeem_code(update, context, code, lang)
+    return True
+
+
 async def _redeem_code(
     update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, lang: str
 ) -> None:
@@ -911,7 +941,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             text=translator.get_string(
                 "memory_set",
                 lang,
-                memory_label=translator.get_string(BUDGET_LABEL_KEY[new_budget], lang),
+                memory_label=_memory_label(translator, new_budget, lang),
             )
         )
         await _render_settings_hub(query, context, lang)
@@ -1102,6 +1132,9 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await context.bot.delete_message(chat_id, status_message.message_id)
         except Exception as exc:
             logger.warning("Voice status cleanup failed type=%s", type(exc).__name__)
+
+    if transcribed_text and await _intercept_codes(update, context, transcribed_text, prompt=False):
+        return
 
     if transcribed_text:
         # Send the transcribed text back to the user
@@ -1804,6 +1837,9 @@ async def worker(name: str, queue: StablePriorityQueue, app_data: dict):
                 # Keep worker-level tests and lightweight adapters compatible with
                 # contexts that only provide the minimum application data.
                 context.application.bot_data.setdefault("translator", translator)
+                if route_intent is RouteIntent.WEB and not _has_full_access(context):
+                    # Access ended while the request waited in the queue.
+                    route_intent = RouteIntent.LOCAL
                 if route_intent is RouteIntent.WEB:
                     await agentic_web_reply_handler(update, context, query, language=lang)
                 else:
@@ -1854,7 +1890,7 @@ def _is_code_message(context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
     happens to be 16 letters long belongs to the conversation.
     """
 
-    if find_code(text) is not None:
+    if contains_code(text):
         return True
     if not context.chat_data.get("awaiting_code"):
         return False
@@ -1881,13 +1917,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await start(update, context)
         return
 
-    if _access_gate_on(context) and _is_code_message(context, message_text):
-        await _redeem_code(
-            update,
-            context,
-            find_code(message_text) or message_text,
-            context.chat_data.get("language", "en"),
-        )
+    if await _intercept_codes(update, context, message_text):
         return
 
     # Add message to buffer and store the latest update object
@@ -1941,6 +1971,8 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     caption = (update.message.caption or "").strip()
+    if await _intercept_codes(update, context, caption, prompt=False):
+        return
     query_text = caption or translator.get_string("image_no_caption_prompt", lang)
 
     # Photos skip the text debounce buffer (one photo is already one complete
@@ -2009,6 +2041,8 @@ async def _accept_document(
 
     request_queue = context.application.bot_data["request_queue"]
     caption = (update.message.caption or "").strip()
+    if await _intercept_codes(update, context, caption, prompt=False):
+        return
 
     # A picture sent "as a file" is an image for the vision model, not a document:
     # the same handling as a photo, including the caption prompt.
