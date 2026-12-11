@@ -80,6 +80,7 @@ EXPECTED_KEYS = {
     "memory_prompt",
     "memory_off",
     "memory_small",
+    "memory_medium",
     "memory_large",
     "memory_invalid",
     "memory_set",

@@ -11,9 +11,12 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-SCHEMA_VERSION = 3
+from brainy_core.memory import DEFAULT_MEMORY_BUDGET as _DEFAULT_MEMORY_BUDGET
 
-DEFAULT_MEMORY_BUDGET = 1000
+SCHEMA_VERSION = 4
+
+# One source of truth: the memory module owns the ladder and the default.
+DEFAULT_MEMORY_BUDGET = _DEFAULT_MEMORY_BUDGET
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -28,7 +31,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
     web_enabled INTEGER NOT NULL DEFAULT 0,
     language TEXT NOT NULL DEFAULT 'en',
     persona TEXT NOT NULL DEFAULT 'assistant',
-    memory_budget INTEGER NOT NULL DEFAULT 1000,
+    memory_budget INTEGER NOT NULL DEFAULT 50000,
     updated_at REAL NOT NULL
 );
 """
@@ -39,6 +42,11 @@ MIGRATION_SQL: dict[int, str] = {
     """,
     3: """
     ALTER TABLE user_settings ADD COLUMN memory_budget INTEGER NOT NULL DEFAULT 1000;
+    """,
+    4: """
+    -- "~1000 characters" left the ladder: the nearest option above it is 10k.
+    -- 10000 is still a choice, so it is not touched.
+    UPDATE user_settings SET memory_budget = 10000 WHERE memory_budget = 1000;
     """,
 }
 

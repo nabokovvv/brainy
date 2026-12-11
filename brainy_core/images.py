@@ -281,14 +281,19 @@ class ImageGenerator:
         if status != 200 or raw is None:
             raise ImageError(REASON_UNAVAILABLE, status)
 
-        body, item = _first_item(raw)
-        if _was_filtered(body, item):
-            raise ImageError(REASON_FILTERED)
-
-        data = _decode_image(item.get("b64_json"))
-        image_type = _image_type(data)
-        if image_type is None or len(data) < _MIN_IMAGE_BYTES:
-            raise ImageError(REASON_UNAVAILABLE)
+        # The gateway answered with 200, so the daily unit bought upstream work
+        # whatever the body turns out to be: every failure from here on is
+        # re-raised with status 200 and is therefore not refunded.
+        try:
+            body, item = _first_item(raw)
+            if _was_filtered(body, item):
+                raise ImageError(REASON_FILTERED)
+            data = _decode_image(item.get("b64_json"))
+            image_type = _image_type(data)
+            if image_type is None or len(data) < _MIN_IMAGE_BYTES:
+                raise ImageError(REASON_UNAVAILABLE)
+        except ImageError as exc:
+            raise ImageError(exc.reason, 200) from None
         mime_type, extension = image_type
         return GeneratedImage(
             data=data,

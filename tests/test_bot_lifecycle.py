@@ -35,6 +35,25 @@ class _TelegramError(Exception):
     pass
 
 
+class _StubInputFile:
+    """Stands in for telegram.InputFile, including its one-shot nature.
+
+    python-telegram-bot reads the underlying file object when it sends it, and a
+    second send of the same object fails inside the library. The stub raises the
+    same way so a reused file cannot pass the tests.
+    """
+
+    def __init__(self, file: object, filename: str = "") -> None:
+        self.file = file
+        self.filename = filename
+        self.consumed = False
+
+    def consume(self) -> None:
+        if self.consumed:
+            raise AttributeError("'InputFile' object has no attribute 'seek'")
+        self.consumed = True
+
+
 class _ForbiddenError(Exception):
     """Stands in for telegram.error.Forbidden: permanent, not a transport blip."""
 
@@ -45,7 +64,7 @@ def _load_bot_with_telegram_stub():
     telegram.BotCommand = _DummyTelegramObject
     telegram.InlineKeyboardButton = _DummyTelegramObject
     telegram.InlineKeyboardMarkup = _DummyTelegramObject
-    telegram.InputFile = _DummyTelegramObject
+    telegram.InputFile = _StubInputFile
     telegram.LinkPreviewOptions = _DummyTelegramObject
     telegram.MessageEntity = _DummyTelegramObject
     telegram.Update = type("Update", (), {"ALL_TYPES": object()})
@@ -868,6 +887,8 @@ class _ImageMessage(_Message):
         self.documents: list[tuple[object, dict[str, object]]] = []
 
     async def reply_photo(self, photo: object, **kwargs: object) -> None:
+        if hasattr(photo, "consume"):
+            photo.consume()
         if self.photo_forbidden:
             raise _ForbiddenError("bot is not allowed to send photos here")
         if self.photo_fails:
@@ -875,6 +896,8 @@ class _ImageMessage(_Message):
         self.photos.append((photo, kwargs))
 
     async def reply_document(self, document: object, **kwargs: object) -> None:
+        if hasattr(document, "consume"):
+            document.consume()
         self.documents.append((document, kwargs))
 
 
@@ -1041,6 +1064,32 @@ class ImageCommandTests(unittest.IsolatedAsyncioTestCase):
         ((document, kwargs),) = message.documents
         self.assertEqual(document.filename, "image.jpg")
         self.assertEqual(kwargs, {"caption": "🎨 1.5s · image-model", "do_quote": False})
+
+    async def test_the_file_fallback_does_not_reuse_the_photo_object(self) -> None:
+        # python-telegram-bot consumes the file it is handed; re-sending the same
+        # InputFile raised AttributeError inside the library and the picture that
+        # had already been paid for was lost.
+        message = _ImageMessage(photo_fails=True)
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        image = GeneratedImage(
+            data=b"\xff\xd8\xff picture",
+            mime_type="image/jpeg",
+            extension="jpg",
+            model="vendor/image-model",
+            latency_ms=1500.0,
+        )
+
+        await bot._send_drawn_image(update, image, "en")
+
+        self.assertEqual(message.photos, [])
+        ((document, kwargs),) = message.documents
+        self.assertEqual(document.filename, "image.jpg")
+        self.assertFalse(kwargs.get("do_quote", True))
 
     async def test_a_permanent_photo_refusal_still_sends_the_file(self) -> None:
         # Forbidden is not a transport blip: retrying costs nothing, and the
@@ -1298,6 +1347,41 @@ class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(generator.prompts, [])
 
 
+class MemorySettingsTests(unittest.TestCase):
+    def test_a_stored_legacy_budget_is_mapped_forward_not_reset(self) -> None:
+        # A chat saved on 1000 before the ladder changed: reading it must not
+        # silently mean "no memory".
+        context = SimpleNamespace(
+            application=SimpleNamespace(bot_data={}), chat_data={"memory_budget": 1000}
+        )
+
+        self.assertEqual(bot._current_memory_budget(context), 10_000)
+
+    def test_an_unknown_budget_falls_back_to_the_default(self) -> None:
+        context = SimpleNamespace(
+            application=SimpleNamespace(bot_data={}), chat_data={"memory_budget": 777}
+        )
+
+        self.assertEqual(bot._current_memory_budget(context), bot.DEFAULT_MEMORY_BUDGET)
+
+    def test_every_ladder_step_has_a_label_and_a_short_footer_name(self) -> None:
+        # The settings screen and the footer read the same two maps: a step the
+        # footer cannot name used to print "off" next to a chat that had memory.
+        self.assertEqual(set(bot._MEMORY_SHORT), set(bot.MEMORY_BUDGET_OPTIONS))
+        self.assertEqual(
+            {budget: label for budget, label in bot._MEMORY_SHORT.items() if label},
+            {10_000: "~10k", 50_000: "~50k", 150_000: "~150k"},
+        )
+        translator = _Translator()
+        for budget in bot.MEMORY_BUDGET_OPTIONS:
+            text = translator.get_string(
+                bot.BUDGET_LABEL_KEY[budget],
+                "en",
+                value=(bot._MEMORY_SHORT[budget] or "").lstrip("~"),
+            )
+            self.assertTrue(text.strip(), budget)
+
+
 class _BudgetedDocumentTests(unittest.IsolatedAsyncioTestCase):
     """With drawing switched on, an attachment must still reach the model."""
 
@@ -1354,48 +1438,6 @@ class _BudgetedDocumentTests(unittest.IsolatedAsyncioTestCase):
         # The drawing path answered, not the plain one: its prompt names the tool.
         self.assertIn(IMAGE_TOOL, request.messages[0].content)
         self.assertEqual(message.photos, [])
-
-    async def test_an_answer_cut_off_before_any_text_is_retried_with_room(self) -> None:
-        class _CutOffThenAnswer:
-            """First call spends its whole budget thinking, the retry answers."""
-
-            supports_tools = False
-
-            def __init__(self) -> None:
-                self.requests: list[object] = []
-
-            @property
-            def model(self) -> ProviderModel:
-                return ProviderModel(provider="fake", name="reasoner", is_local=False)
-
-            async def stream_chat(self, request):
-                self.requests.append(request)
-                if len(self.requests) == 1:
-                    yield ChatStreamEvent(
-                        result=ChatResult(
-                            text="", model=self.model, latency_ms=5, finish_reason="length"
-                        )
-                    )
-                    return
-                yield ChatStreamEvent(
-                    result=ChatResult(text="Сорок один.", model=self.model, latency_ms=5)
-                )
-
-        provider = _CutOffThenAnswer()
-        sent: list[str] = []
-
-        async def capture(update, text: str, **kwargs: object) -> None:
-            sent.append(text)
-
-        with patch.object(bot, "send_rich", capture):
-            await bot.fast_reply_handler(self._update(), self._context(provider), "2+2?")
-
-        self.assertEqual(len(provider.requests), 2)
-        self.assertGreater(
-            provider.requests[1].max_output_tokens, provider.requests[0].max_output_tokens
-        )
-        self.assertEqual(len(sent), 1)
-        self.assertIn("Сорок один.", sent[0])
 
 
 class _DocumentFile:

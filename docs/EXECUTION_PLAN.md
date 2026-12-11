@@ -284,11 +284,22 @@ Full-context retention smoke прошёл на фактических
     рядом с Web OFF/ON; 4 персоны — Assistant/Kawaii/Bro/Sarcastic rival; locale-parity
     на всех 8 локалях; toggle не меняет grounding/citation format). Реализовано в
     `brainy_core/persona.py` + `bot.py` + `storage.py`, см. `docs/BACKLOG_IDEAS.md`.
-   - [x] Char-budget multi-turn memory (per-chat, in-memory only; выбор 0/1000/10000
-    символов — ⚡/🐇/🐢; whole-message tail bounded by budget, never split; применяется к
-    local fast path и Web ON synthesis; на диск пишется только настройка `memory_budget`,
-    содержимое диалога — никогда; locale-parity на всех 8 локалях). Реализовано в
-    `brainy_core/memory.py` + `bot.py` + `storage.py` (schema v3), см. `docs/BACKLOG_IDEAS.md`.
+   - [x] Char-budget multi-turn memory (per-chat, in-memory only; выбор 0/10k/50k/150k
+    символов — ⚡/🐇/🐎/🐋, по умолчанию 50k; whole-message tail bounded by budget, never
+    split; применяется к local fast path и Web ON synthesis; на диск пишется только настройка
+    `memory_budget`, содержимое диалога — никогда; locale-parity на всех 8 локалях).
+    Реализовано в `brainy_core/memory.py` + `bot.py` + `storage.py` (schema v4).
+   - [x] Контекст поднят «грамотно»: бюджет в символах (модель ротируется), 3.10 символа на
+    токен измерены как худший случай, поэтому `estimate_tokens` делит на 3. Один запрос
+    ограничен `MAX_SENT_CHARS=150k` (~48k токенов — меньше 65k окна шлюза и втрое меньше
+    самого узкого участника комбо), история урезается под вопрос и текст документа, а не
+    наоборот. Буфер хранения — 2 запроса (300k) и 2000 сообщений: при cap 200 сообщений
+    чат на верхнем бюджете терял первый ход и не мог ответить на вопрос о нём.
+    Живая проверка: 42.7k символов (14.2k токенов) — первый ход вспоминается.
+   - [x] Ошибка провайдера с `tools` больше не уходит в локальный fallback: локальная модель
+    отвечала «картинка готова» без вызова инструмента (проверено). Пиксели не проверяются.
+   - [ ] Когда появятся платные тарифы — верхнюю ступень (150k) отдать платным, бесплатным
+    оставить 10k/50k.
 
 Checkpoint UX: Bot API 10.0+ `sendMessageDraft` подключён через PTB 22.8 как
 неблокирующий fail-soft animated Thinking preview; typing остаётся fallback. Это

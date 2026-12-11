@@ -38,8 +38,11 @@ class FallbackInferenceProvider:
     def _fallback_can_serve(self, request: ChatRequest) -> bool:
         # A tool request carries tool specs and tool-role messages. A provider
         # that cannot do tools would silently drop the specs and answer as if
-        # no tool existed, so such a request must fail instead of falling back.
-        return not request.tools or bool(getattr(self._fallback, "supports_tools", False))
+        # no tool existed - a drawing request would come back as a sentence
+        # claiming the picture was made. Such a request must fail instead.
+        # (Making the fallback able to take tools turned exactly that into a
+        # real bug once; the guard stays.)
+        return not request.tools
 
     async def chat(self, request: ChatRequest) -> ChatResult:
         try:

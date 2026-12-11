@@ -327,6 +327,26 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(budget.used, 1)
 
+    async def test_a_refused_picture_is_still_charged(self) -> None:
+        # HTTP 200 with a filter reason: the gateway did the work, so the daily
+        # unit stays spent even though nothing usable came back.
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = DailyRequestBudget(Path(tmp) / "image.json", provider="image", limit=5)
+
+            await self._assert_fails(
+                _replying(_body(finish_reason="CONTENT_FILTERED")), REASON_FILTERED, budget=budget
+            )
+
+            self.assertEqual(budget.used, 1)
+
+    async def test_an_answer_without_a_picture_is_still_charged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = DailyRequestBudget(Path(tmp) / "image.json", provider="image", limit=5)
+
+            await self._assert_fails(_replying({"data": []}), REASON_UNAVAILABLE, budget=budget)
+
+            self.assertEqual(budget.used, 1)
+
     async def test_empty_description_is_refused_before_any_request(self) -> None:
         calls = 0
 

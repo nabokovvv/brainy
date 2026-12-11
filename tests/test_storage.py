@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from storage import (
+    DEFAULT_MEMORY_BUDGET,
     AsyncUserSettingsRepo,
     MIGRATION_SQL,
     SCHEMA_VERSION,
@@ -243,7 +244,7 @@ class AsyncUserSettingsRepoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.language, "ru")
         self.assertTrue(settings.web_enabled)
         self.assertEqual(settings.persona, "bro")
-        self.assertEqual(settings.memory_budget, 1000)
+        self.assertEqual(settings.memory_budget, DEFAULT_MEMORY_BUDGET)
 
     async def test_serialized_repo_persists_memory_budget(self) -> None:
         await self.repo.upsert(43, memory_budget=10000)
@@ -328,9 +329,9 @@ class MemoryBudgetTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo = UserSettingsRepo()
 
-    def test_default_memory_budget_is_1000(self) -> None:
+    def test_default_memory_budget_is_the_ladder_default(self) -> None:
         settings = self.repo.upsert(123)
-        self.assertEqual(settings.memory_budget, 1000)
+        self.assertEqual(settings.memory_budget, 50_000)
 
     def test_upsert_updates_memory_budget(self) -> None:
         self.repo.upsert(123, memory_budget=1000)
@@ -356,11 +357,34 @@ class SQLiteMemoryBudgetTests(unittest.TestCase):
 
         os.unlink(self.tmp.name)
 
-    def test_default_memory_budget_is_1000(self) -> None:
+    def test_default_memory_budget_is_the_ladder_default(self) -> None:
         self.repo.upsert(100)
         settings = self.repo.get(100)
         self.assertIsNotNone(settings)
-        self.assertEqual(settings.memory_budget, 1000)
+        self.assertEqual(settings.memory_budget, 50_000)
+
+    def test_legacy_budgets_are_moved_up_by_the_migration(self) -> None:
+        # A chat that picked "~1000 characters" before the ladder changed must
+        # not end up on a value the settings screen no longer offers, and must
+        # not be dropped to "no memory" either.
+        self.repo.upsert(200, memory_budget=0)
+        self.repo.upsert(201, memory_budget=0)
+        self.repo._conn.execute("UPDATE user_settings SET memory_budget = 1000 WHERE chat_id = 200")
+        self.repo._conn.execute(
+            "UPDATE user_settings SET memory_budget = 10000 WHERE chat_id = 201"
+        )
+        self.repo._conn.execute("UPDATE schema_version SET version = 3")
+        self.repo._conn.commit()
+        self.repo.close()
+
+        migrated = SQLiteUserSettingsRepo(self.tmp.name)
+        first = migrated.get(200)
+        second = migrated.get(201)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertEqual(first.memory_budget, 10_000)
+        # 10000 is still on the ladder: the migration must leave it alone.
+        self.assertEqual(second.memory_budget, 10_000)
 
     def test_crud_persists_memory_budget(self) -> None:
         self.repo.upsert(101, web_enabled=False, language="en", memory_budget=10000)

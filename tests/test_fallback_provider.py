@@ -159,17 +159,20 @@ class FallbackToolRequestTests(unittest.IsolatedAsyncioTestCase):
                 pass
         self.assertEqual(fallback.calls, 0)
 
-    async def test_tool_request_falls_back_when_the_fallback_supports_tools(self):
+    async def test_tool_request_never_falls_back_even_to_a_tool_capable_provider(self):
+        # A different provider answers "нарисуй лису" with a sentence that says
+        # the picture was made, without ever calling the tool (measured on the
+        # local model). Handing a tool request on would turn that into a lie the
+        # user pays for, so the failure must reach the caller instead.
         primary = _Provider("omnirouter", error=ProviderUnavailableError("omnirouter", 503))
         fallback = _Provider(
             "other", ChatResult("ok", ProviderModel("other", "tool-model", False), 20)
         )
         fallback.supports_tools = True
 
-        result = await FallbackInferenceProvider(primary, fallback).chat(_tool_request())
-
-        self.assertEqual(result.text, "ok")
-        self.assertEqual(fallback.calls, 1)
+        with self.assertRaises(ProviderUnavailableError):
+            await FallbackInferenceProvider(primary, fallback).chat(_tool_request())
+        self.assertEqual(fallback.calls, 0)
 
     async def test_supports_tools_follows_the_primary(self):
         primary = _Provider("ollama")

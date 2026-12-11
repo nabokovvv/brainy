@@ -60,6 +60,7 @@ from brainy_core.persona import (
 from brainy_core.memory import (
     BUDGET_LABEL_KEY,
     MEMORY_BUDGET_OPTIONS,
+    normalize_budget,
     add_turn,
     clear,
     get_history,
@@ -72,7 +73,7 @@ from brainy_core.providers import (
     OllamaProvider,
     OpenAICompatibleRemoteProvider,
 )
-from brainy_core.image_tool import IMAGE_TOOL, ImageReply, ImageToolAgent
+from brainy_core.image_tool import ImageReply, ImageToolAgent
 from brainy_core.images import (
     REASON_FILTERED as IMAGE_REASON_FILTERED,
     REASON_LIMIT as IMAGE_REASON_LIMIT,
@@ -210,7 +211,12 @@ LANGUAGE_DISPLAY: dict[str, str] = {
 }
 
 # Compact, language-neutral labels for memory budgets (footer + hub button).
-_MEMORY_SHORT: dict[int, str | None] = {0: None, 1000: "~1k", 10000: "~10k"}
+_MEMORY_SHORT: dict[int, str | None] = {
+    0: None,
+    10_000: "~10k",
+    50_000: "~50k",
+    150_000: "~150k",
+}
 
 
 def _memory_short_label(translator, lang: str, budget: int) -> str:
@@ -301,7 +307,29 @@ def _current_persona(context: ContextTypes.DEFAULT_TYPE) -> str:
 
 def _current_memory_budget(context: ContextTypes.DEFAULT_TYPE) -> int:
     budget = context.chat_data.get("memory_budget", DEFAULT_MEMORY_BUDGET)
-    return budget if is_valid_budget(budget) else DEFAULT_MEMORY_BUDGET
+    if not is_valid_budget(budget):
+        return DEFAULT_MEMORY_BUDGET
+    return normalize_budget(budget)
+
+
+def _history_for(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, *, reserve_chars: int = 0
+) -> tuple[ChatMessage, ...]:
+    """Conversation history trimmed so question + attachment + history fit one request."""
+
+    return get_history(chat_id, _current_memory_budget(context), reserve_chars=reserve_chars)
+
+
+def _reserved_chars(query: str, documents, images: tuple[str, ...]) -> int:
+    """Room the current message needs: its text, document text, and one photo each.
+
+    An attached photo is not counted by its base64 length (megabytes of text that
+    are not sent as text); a vision model bills a few hundred tokens per picture,
+    which is ~3k characters at the measured ratio.
+    """
+
+    document_chars = sum(len(document.text) for document in documents)
+    return len(query) + document_chars + 3_000 * len(images)
 
 
 def get_memory_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> InlineKeyboardMarkup:
@@ -311,7 +339,11 @@ def get_memory_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inline
         [
             InlineKeyboardButton(
                 ("✓ " if budget == current else "")
-                + translator.get_string(BUDGET_LABEL_KEY[budget], lang),
+                + translator.get_string(
+                    BUDGET_LABEL_KEY[budget],
+                    lang,
+                    value=(_MEMORY_SHORT.get(budget) or "").lstrip("~"),
+                ),
                 callback_data=f"{ACTION_SET_MEMORY}_{budget}",
             )
         ]
@@ -987,19 +1019,6 @@ def _fast_user_turn(
     ).messages[-1]
 
 
-def _fast_reply_tools(provider, context: ContextTypes.DEFAULT_TYPE, update: Update) -> tuple:
-    """The tool to offer on an ordinary reply: drawing, when it can be used now."""
-
-    budget = context.application.bot_data.get("image_tool_budget")
-    if budget is None or not getattr(provider, "supports_tools", False):
-        return ()
-    if budget.pending >= _IMAGE_MAX_PENDING:
-        return ()
-    if budget.limiter.remaining(_image_limit_key(update)) <= 0:
-        return ()
-    return (IMAGE_TOOL,)
-
-
 async def _stream_fast_reply(
     provider,
     query: str,
@@ -1008,7 +1027,6 @@ async def _stream_fast_reply(
     history,
     images: tuple[str, ...],
     documents,
-    tools: tuple,
     max_output_tokens: int,
     draft_updates: asyncio.Queue[str],
 ):
@@ -1021,7 +1039,6 @@ async def _stream_fast_reply(
         history=history,
         images=images,
         documents=documents,
-        tools=tools,
         max_output_tokens=max_output_tokens,
     )
     stream_chat = getattr(provider, "stream_chat", None)
@@ -1079,7 +1096,11 @@ async def fast_reply_handler(
         if provider is None:
             raise RuntimeError("Inference provider is not configured")
         drawn: tuple[GeneratedImage, ...] = ()
-        history = get_history(chat_id, _current_memory_budget(context))
+        history = _history_for(
+            context,
+            chat_id,
+            reserve_chars=_reserved_chars(query, extracted, images),
+        )
         # Outside the inference gate on purpose: the picture itself takes seconds,
         # and holding the one slot that every other chat waits for would make one
         # drawing stall the whole bot. The agent takes the gate around its own
@@ -1108,8 +1129,10 @@ async def fast_reply_handler(
             latency_ms = drawn_reply.latency_ms
         else:
             async with llm_semaphore:
-                tools = _fast_reply_tools(provider, context, update)
-                tokens = FAST_MAX_OUTPUT_TOKENS
+                # No tools here: the drawing tool is offered by the agent path
+                # only, because offering it twice spends the output budget on a
+                # call that fails when the gateway drops tool requests, and the
+                # local fallback cannot run tools at all.
                 result = await _stream_fast_reply(
                     provider,
                     query,
@@ -1118,31 +1141,9 @@ async def fast_reply_handler(
                     history,
                     images,
                     extracted,
-                    tools,
-                    tokens,
+                    FAST_MAX_OUTPUT_TOKENS,
                     draft_updates,
                 )
-                if (
-                    result.finish_reason == "length"
-                    and not result.text.strip()
-                    and not result.tool_calls
-                ):
-                    # A reasoning model spent the whole budget thinking and wrote
-                    # nothing. Retrying once with room is cheaper than showing the
-                    # user an empty bubble for a request that was answered.
-                    tokens = min(tokens * 2, 8192)
-                    result = await _stream_fast_reply(
-                        provider,
-                        query,
-                        lang,
-                        context,
-                        history,
-                        images,
-                        extracted,
-                        tools,
-                        tokens,
-                        draft_updates,
-                    )
                 final_answer = result.text
                 model_name = result.model.name
                 model_provider = result.model.provider
@@ -1292,7 +1293,7 @@ async def grounded_web_reply_handler(
             bundle,
             detailed=deep,
             persona=_current_persona(context),
-            history=get_history(chat_id, _current_memory_budget(context)),
+            history=_history_for(context, chat_id, reserve_chars=len(query)),
         )
         remaining = (
             max(0.1, deep_deadline - asyncio.get_running_loop().time())
@@ -1442,7 +1443,7 @@ async def agentic_web_reply_handler(
                     query,
                     language,
                     persona=_current_persona(context),
-                    history=get_history(chat_id, _current_memory_budget(context)),
+                    history=_history_for(context, chat_id, reserve_chars=len(query)),
                     llm_gate=llm_semaphore,
                     on_progress=show_progress,
                     on_text=show_text,
@@ -2167,9 +2168,15 @@ async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) ->
     if message is None:
         return
     caption = f"🎨 {image.latency_ms / 1000:.1f}s · {_short_model_name(image.model)}"
-    picture = InputFile(io.BytesIO(image.data), filename=f"image.{image.extension}")
+
+    def fresh_file() -> InputFile:
+        # python-telegram-bot consumes the file object it is handed, so the
+        # retry and the file fallback each need their own: reusing one lost the
+        # picture inside the library with an AttributeError.
+        return InputFile(io.BytesIO(image.data), filename=f"image.{image.extension}")
+
     try:
-        await _send_with_retry(lambda: message.reply_photo(picture, caption=caption))
+        await _send_with_retry(lambda: message.reply_photo(fresh_file(), caption=caption))
         return
     except Exception as exc:
         # BadRequest is the common case (Telegram refuses this file as a photo),
@@ -2178,7 +2185,7 @@ async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) ->
         logger.warning("Photo send failed type=%s; sending as a file", type(exc).__name__)
     try:
         await _send_with_retry(
-            lambda: message.reply_document(picture, caption=caption, do_quote=False)
+            lambda: message.reply_document(fresh_file(), caption=caption, do_quote=False)
         )
     except Exception as exc:
         # The reply itself is still worth sending; only the picture is lost.

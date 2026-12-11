@@ -61,8 +61,8 @@
     "persona_set": "Persona set to {persona_name}.",
     "memory_prompt": "Memory (previous messages sent to the model):",
     "memory_off": "⚡ No memory",
-    "memory_small": "🐇 ~1000 characters",
-    "memory_large": "🐢 ~10000 characters",
+    "memory_small": "🐇 ~{value} chars",
+    "memory_large": "🐋 ~{value} chars",
     "memory_invalid": "Unknown memory setting.",
     "memory_set": "Memory: {memory_label}",
     "image_no_caption_prompt": "Describe what you see in this image.",
@@ -75,7 +75,8 @@
     "image_usage": "Describe the picture after the command, for example: /image a red fox in the snow",
     "error_image_unavailable": "I couldn't make the picture right now. Please try again in a minute.",
     "error_image_filtered": "The image service declined this description. Try wording it differently.",
-    "error_image_limit": "That's the picture limit for today. It resets tomorrow."
+    "error_image_limit": "That's the picture limit for today. It resets tomorrow.",
+    "memory_medium": "🐎 ~{value} chars"
   },
   "es": {
     "welcome_new_user": "👋 ¡Hola! Soy Brainy — un asistente de IA gratuito con búsqueda web.\n\nEnvíame un mensaje — los mensajes de voz también funcionan. Tu configuración está abajo; toca para cambiarla.\n\n/new — empezar un chat nuevo\n/settings — abrir ajustes",
@@ -139,8 +140,8 @@
     "persona_set": "Persona cambiada a {persona_name}.",
     "memory_prompt": "Memoria (mensajes anteriores enviados al modelo):",
     "memory_off": "⚡ Sin memoria",
-    "memory_small": "🐇 ~1000 caracteres",
-    "memory_large": "🐢 ~10000 caracteres",
+    "memory_small": "🐇 ~{value} caracteres",
+    "memory_large": "🐋 ~{value} caracteres",
     "memory_invalid": "Configuración de memoria desconocida.",
     "memory_set": "Memoria: {memory_label}",
     "image_no_caption_prompt": "Describe lo que ves en esta imagen.",
@@ -153,7 +154,8 @@
     "image_usage": "Describe la imagen después del comando, por ejemplo: /image un zorro rojo en la nieve",
     "error_image_unavailable": "No pude crear la imagen ahora. Inténtalo de nuevo en un minuto.",
     "error_image_filtered": "El servicio de imágenes rechazó esta descripción. Prueba a formularla de otra manera.",
-    "error_image_limit": "Has alcanzado el límite de imágenes de hoy. Se renueva mañana."
+    "error_image_limit": "Has alcanzado el límite de imágenes de hoy. Se renueva mañana.",
+    "memory_medium": "🐎 ~{value} caracteres"
   },
   "ru": {
     "welcome_new_user": "👋 Привет! Я Brainy — бесплатный ИИ-ассистент с веб-поиском.\n\nПросто напишите сообщение — голосовые тоже работают. Ваши настройки ниже, нажмите, чтобы изменить.\n\n/new — начать новый чат\n/settings — настройки",
@@ -217,8 +219,8 @@
     "persona_set": "Персона установлена: {persona_name}.",
     "memory_prompt": "Память (предыдущие сообщения, отправляемые модели):",
     "memory_off": "⚡ Без памяти",
-    "memory_small": "🐇 ~1000 символов",
-    "memory_large": "🐢 ~10000 символов",
+    "memory_small": "🐇 ~{value} символов",
+    "memory_large": "🐋 ~{value} символов",
     "memory_invalid": "Неизвестная настройка памяти.",
     "memory_set": "Память: {memory_label}",
     "image_no_caption_prompt": "Опиши, что ты видишь на этом изображении.",
@@ -231,7 +233,8 @@
     "image_usage": "Опишите картинку после команды, например: /image рыжая лиса на снегу",
     "error_image_unavailable": "Не получилось создать картинку. Попробуйте ещё раз через минуту.",
     "error_image_filtered": "Сервис картинок отклонил это описание. Попробуйте сформулировать иначе.",
-    "error_image_limit": "Лимит картинок на сегодня исчерпан. Он обновится завтра."
+    "error_image_limit": "Лимит картинок на сегодня исчерпан. Он обновится завтра.",
+    "memory_medium": "🐎 ~{value} символов"
   },
   "pt": {
     "welcome_new_user": "👋 Olá! Sou o Brainy — um assistente de IA gratuito com pesquisa na web.\n\nÉ só me enviar uma mensagem — voz também funciona. Suas configurações estão abaixo; toque para alterar.\n\n/new — começar um chat novo\n/settings — abrir configurações",
@@ -295,8 +298,8 @@
     "persona_set": "Persona definida para {persona_name}.",
     "memory_prompt": "Memória (mensagens anteriores enviadas ao modelo):",
     "memory_off": "⚡ Sem memória",
-    "memory_small": "🐇 ~1000 caracteres",
-    "memory_large": "🐢 ~10000 caracteres",
+    "memory_small": "🐇 ~{value} caracteres",
+    "memory_large": "🐋 ~{value} caracteres",
     "memory_invalid": "Configuração de memória desconhecida.",
     "memory_set": "Memória: {memory_label}",
     "image_no_caption_prompt": "Descreva o que você vê nesta imagem.",
@@ -309,7 +312,8 @@
     "image_usage": "Descreva a imagem depois do comando, por exemplo: /image uma raposa vermelha na neve",
     "error_image_unavailable": "Não consegui criar a imagem agora. Tente novamente em um minuto.",
     "error_image_filtered": "O serviço de imagens recusou esta descrição. Tente descrever de outra forma.",
-    "error_image_limit": "Você atingiu o limite de imagens de hoje. Ele é renovado amanhã."
+    "error_image_limit": "Você atingiu o limite de imagens de hoje. Ele é renovado amanhã.",
+    "memory_medium": "🐎 ~{value} caracteres"
   },
   "fr": {
     "welcome_new_user": "👋 Salut ! Je suis Brainy — un assistant IA gratuit avec recherche web.\n\nEnvoyez-moi simplement un message — les messages vocaux fonctionnent aussi. Vos réglages sont ci-dessous, touchez pour modifier.\n\n/new — nouveau chat\n/settings — réglages",
@@ -373,8 +377,8 @@
     "persona_set": "Persona définie sur {persona_name}.",
     "memory_prompt": "Mémoire (messages précédents envoyés au modèle) :",
     "memory_off": "⚡ Sans mémoire",
-    "memory_small": "🐇 ~1000 caractères",
-    "memory_large": "🐢 ~10000 caractères",
+    "memory_small": "🐇 ~{value} caractères",
+    "memory_large": "🐋 ~{value} caractères",
     "memory_invalid": "Paramètre de mémoire inconnu.",
     "memory_set": "Mémoire : {memory_label}",
     "image_no_caption_prompt": "Décris ce que tu vois sur cette image.",
@@ -387,7 +391,8 @@
     "image_usage": "Décrivez l’image après la commande, par exemple : /image un renard roux dans la neige",
     "error_image_unavailable": "Je n’ai pas pu créer l’image pour le moment. Réessayez dans une minute.",
     "error_image_filtered": "Le service d’images a refusé cette description. Essayez de la formuler autrement.",
-    "error_image_limit": "La limite d’images pour aujourd’hui est atteinte. Elle sera réinitialisée demain."
+    "error_image_limit": "La limite d’images pour aujourd’hui est atteinte. Elle sera réinitialisée demain.",
+    "memory_medium": "🐎 ~{value} caractères"
   },
   "de": {
     "welcome_new_user": "👋 Hallo! Ich bin Brainy — ein kostenloser KI-Assistent mit Websuche.\n\nSchick mir einfach eine Nachricht — Sprachnachrichten funktionieren auch. Deine Einstellungen sind unten; tippe zum Ändern.\n\n/new — neuen Chat starten\n/settings — Einstellungen",
@@ -451,8 +456,8 @@
     "persona_set": "Persona auf {persona_name} gesetzt.",
     "memory_prompt": "Speicher (vorherige, an das Modell gesendete Nachrichten):",
     "memory_off": "⚡ Kein Speicher",
-    "memory_small": "🐇 ~1000 Zeichen",
-    "memory_large": "🐢 ~10000 Zeichen",
+    "memory_small": "🐇 ~{value} Zeichen",
+    "memory_large": "🐋 ~{value} Zeichen",
     "memory_invalid": "Unbekannte Speichereinstellung.",
     "memory_set": "Speicher: {memory_label}",
     "image_no_caption_prompt": "Beschreibe, was du auf diesem Bild siehst.",
@@ -465,7 +470,8 @@
     "image_usage": "Beschreibe das Bild nach dem Befehl, zum Beispiel: /image ein roter Fuchs im Schnee",
     "error_image_unavailable": "Ich konnte das Bild gerade nicht erstellen. Bitte versuche es in einer Minute erneut.",
     "error_image_filtered": "Der Bilddienst hat diese Beschreibung abgelehnt. Versuche es mit einer anderen Formulierung.",
-    "error_image_limit": "Das Bildlimit für heute ist erreicht. Morgen wird es zurückgesetzt."
+    "error_image_limit": "Das Bildlimit für heute ist erreicht. Morgen wird es zurückgesetzt.",
+    "memory_medium": "🐎 ~{value} Zeichen"
   },
   "tr": {
     "welcome_new_user": "👋 Merhaba! Ben Brainy — web aramalı ücretsiz bir yapay zekâ asistanı.\n\nBana bir mesaj gönder — sesli mesajlar da çalışır. Ayarların aşağıda; değiştirmek için dokun.\n\n/new — yeni sohbet başlat\n/settings — ayarlar",
@@ -529,8 +535,8 @@
     "persona_set": "Persona {persona_name} olarak ayarlandı.",
     "memory_prompt": "Bellek (modele gönderilen önceki mesajlar):",
     "memory_off": "⚡ Belleksiz",
-    "memory_small": "🐇 ~1000 karakter",
-    "memory_large": "🐢 ~10000 karakter",
+    "memory_small": "🐇 ~{value} karakter",
+    "memory_large": "🐋 ~{value} karakter",
     "memory_invalid": "Bilinmeyen bellek ayarı.",
     "memory_set": "Bellek: {memory_label}",
     "image_no_caption_prompt": "Bu görselde ne gördüğünü anlat.",
@@ -543,7 +549,8 @@
     "image_usage": "Komuttan sonra resmi tarif edin, örneğin: /image karda kızıl bir tilki",
     "error_image_unavailable": "Şu anda resmi oluşturamadım. Lütfen bir dakika sonra tekrar deneyin.",
     "error_image_filtered": "Görsel servisi bu tarifi reddetti. Farklı bir şekilde ifade etmeyi deneyin.",
-    "error_image_limit": "Bugünkü resim sınırına ulaştınız. Sınır yarın sıfırlanır."
+    "error_image_limit": "Bugünkü resim sınırına ulaştınız. Sınır yarın sıfırlanır.",
+    "memory_medium": "🐎 ~{value} karakter"
   },
   "id": {
     "welcome_new_user": "👋 Halo! Saya Brainy — asisten AI gratis dengan pencarian web.\n\nCukup kirim pesan — pesan suara juga bisa. Pengaturan Anda ada di bawah; ketuk untuk mengubah.\n\n/new — mulai chat baru\n/settings — pengaturan",
@@ -607,8 +614,8 @@
     "persona_set": "Persona diatur ke {persona_name}.",
     "memory_prompt": "Memori (pesan sebelumnya yang dikirim ke model):",
     "memory_off": "⚡ Tanpa memori",
-    "memory_small": "🐇 ~1000 karakter",
-    "memory_large": "🐢 ~10000 karakter",
+    "memory_small": "🐇 ~{value} karakter",
+    "memory_large": "🐋 ~{value} karakter",
     "memory_invalid": "Pengaturan memori tidak dikenal.",
     "memory_set": "Memori: {memory_label}",
     "image_no_caption_prompt": "Jelaskan apa yang kamu lihat di gambar ini.",
@@ -621,6 +628,7 @@
     "image_usage": "Jelaskan gambarnya setelah perintah, misalnya: /image rubah merah di salju",
     "error_image_unavailable": "Gambar belum bisa saya buat saat ini. Coba lagi sebentar lagi.",
     "error_image_filtered": "Layanan gambar menolak deskripsi ini. Coba gunakan kata-kata lain.",
-    "error_image_limit": "Batas gambar hari ini sudah tercapai. Batas akan direset besok."
+    "error_image_limit": "Batas gambar hari ini sudah tercapai. Batas akan direset besok.",
+    "memory_medium": "🐎 ~{value} karakter"
   }
 }
