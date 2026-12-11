@@ -210,6 +210,14 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
             Settings.from_env({"FILE_OUTPUT_ENABLED": "later"})
 
+    def test_access_codes_are_off_by_default(self) -> None:
+        settings = Settings.from_env({})
+        self.assertFalse(settings.access_codes_enabled)
+        self.assertTrue(settings.access_db_path.endswith("access.sqlite3"))
+        self.assertTrue(Settings.from_env({"ACCESS_CODES_ENABLED": "true"}).access_codes_enabled)
+        with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
+            Settings.from_env({"ACCESS_CODES_ENABLED": "maybe"})
+
     def test_invalid_web_enabled_default_flag_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
             Settings.from_env({"WEB_ENABLED_DEFAULT": "sometimes"})

@@ -20,6 +20,7 @@ import telegram.error
 from telegramify_markdown import ContentType, telegramify
 from telegram import (
     BotCommand,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputFile,
@@ -111,6 +112,15 @@ from localization import Translator
 from page_processor import PageFetcher, public_only_connector
 from telegram_renderer import sanitize_untrusted_markdown
 from storage import AsyncUserSettingsRepo, DEFAULT_MEMORY_BUDGET, SQLiteUserSettingsRepo
+from brainy_core.access import (
+    FREE_DOCUMENT_CHARS,
+    FREE_MEMORY_BUDGET,
+    AccessStore,
+    AsyncAccessStore,
+    AttemptLimiter,
+    looks_like_code,
+    normalize_code,
+)
 from utils import strip_think
 
 # ---------------------------------------------------------------------------#
@@ -144,6 +154,12 @@ ACTION_SHOW_PERSONAS = "ACTION_SHOW_PERSONAS"
 ACTION_SET_PERSONA = "ACTION_SET_PERSONA"
 ACTION_SHOW_MEMORY = "ACTION_SHOW_MEMORY"
 ACTION_SET_MEMORY = "ACTION_SET_MEMORY"
+ACTION_ACCESS_ENTER = "ACTION_ACCESS_ENTER"
+ACTION_ACCESS_FREE = "ACTION_ACCESS_FREE"
+# How often a chat re-reads its grant: the owner's CLI can grant or revoke while
+# the bot runs, and a minute of delay is fine for either.
+_ACCESS_RECHECK_SECONDS = 60.0
+_CODE_PLACEHOLDER = "BRN-XXXX-XXXX-XXXX-XXXX"
 
 _FEEDBACK_SAMPLE_MIN = 8
 _FEEDBACK_SAMPLE_MAX = 12
@@ -254,8 +270,44 @@ def get_all_languages_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+def _access_gate_on(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    return context.application.bot_data.get("access_store") is not None
+
+
+def _has_full_access(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Everything is open when codes are off; otherwise only a live grant opens it."""
+
+    if not _access_gate_on(context):
+        return True
+    return float(context.chat_data.get("paid_until") or 0.0) > time.time()
+
+
+async def _refresh_access(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    store = context.application.bot_data.get("access_store")
+    if store is None:
+        return
+    now = time.time()
+    if now - float(context.chat_data.get("access_checked_at") or 0.0) < _ACCESS_RECHECK_SECONDS:
+        return
+    try:
+        context.chat_data["paid_until"] = await store.paid_until(chat_id)
+    except Exception as exc:
+        # A broken store must not hand out access: keep what was known before.
+        logger.error("Access lookup failed type=%s", type(exc).__name__)
+        return
+    context.chat_data["access_checked_at"] = now
+
+
+def _access_date(until: float) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(until))
+
+
 def _current_route_intent(context: ContextTypes.DEFAULT_TYPE) -> RouteIntent:
-    return RouteIntent.WEB if context.chat_data.get("web_enabled", False) else RouteIntent.LOCAL
+    # Free mode has no web: the toggle stays as the user left it and comes back
+    # on its own once a code is entered.
+    if context.chat_data.get("web_enabled", False) and _has_full_access(context):
+        return RouteIntent.WEB
+    return RouteIntent.LOCAL
 
 
 async def _ensure_settings_loaded(
@@ -264,6 +316,7 @@ async def _ensure_settings_loaded(
 ) -> None:
     """Hydrate PTB chat_data once without persisting any dialogue content."""
 
+    await _refresh_access(context, chat_id)
     if "language" in context.chat_data:
         return
     repo = context.application.bot_data.get("settings_repo")
@@ -311,9 +364,10 @@ def _current_persona(context: ContextTypes.DEFAULT_TYPE) -> str:
 
 def _current_memory_budget(context: ContextTypes.DEFAULT_TYPE) -> int:
     budget = context.chat_data.get("memory_budget", DEFAULT_MEMORY_BUDGET)
-    if not is_valid_budget(budget):
-        return DEFAULT_MEMORY_BUDGET
-    return normalize_budget(budget)
+    budget = normalize_budget(budget) if is_valid_budget(budget) else DEFAULT_MEMORY_BUDGET
+    if not _has_full_access(context):
+        return min(budget, FREE_MEMORY_BUDGET)
+    return budget
 
 
 def _history_for(
@@ -343,6 +397,7 @@ def get_memory_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inline
         [
             InlineKeyboardButton(
                 ("✓ " if budget == current else "")
+                + ("🔒 " if _memory_step_locked(context, budget) else "")
                 + translator.get_string(
                     BUDGET_LABEL_KEY[budget],
                     lang,
@@ -355,6 +410,29 @@ def get_memory_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inline
     ]
     rows.append(_back_row(translator, lang))
     return InlineKeyboardMarkup(rows)
+
+
+def _memory_step_locked(context: ContextTypes.DEFAULT_TYPE, budget: int) -> bool:
+    return budget > FREE_MEMORY_BUDGET and not _has_full_access(context)
+
+
+def get_access_keyboard(translator, lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    translator.get_string("access_button_enter", lang),
+                    callback_data=ACTION_ACCESS_ENTER,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    translator.get_string("access_button_free", lang),
+                    callback_data=ACTION_ACCESS_FREE,
+                )
+            ],
+        ]
+    )
 
 
 def get_persona_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> InlineKeyboardMarkup:
@@ -393,8 +471,20 @@ def get_settings_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inli
     )
     persona_label = translator.get_string(f"persona_{_current_persona(context)}", lang)
     memory_label = _memory_short_label(translator, lang, _current_memory_budget(context))
+    access_rows: list[list[InlineKeyboardButton]] = []
+    if _access_gate_on(context):
+        if _has_full_access(context):
+            access_label = translator.get_string(
+                "access_status_paid",
+                lang,
+                date=_access_date(float(context.chat_data.get("paid_until") or 0.0)),
+            )
+        else:
+            access_label = translator.get_string("access_status_free", lang)
+        access_rows.append([InlineKeyboardButton(access_label, callback_data=ACTION_ACCESS_ENTER)])
     return InlineKeyboardMarkup(
-        [
+        access_rows
+        + [
             [
                 InlineKeyboardButton(
                     translator.get_string(web_key, lang), callback_data=ACTION_TOGGLE_WEB
@@ -544,6 +634,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_lang = context.chat_data.get("language")
     translator = context.application.bot_data["translator"]
 
+    is_new = not user_lang
     if not user_lang:
         detected_lang = update.effective_user.language_code
         user_lang = detected_lang if detected_lang in translator.supported_languages else "en"
@@ -554,15 +645,98 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             language=user_lang,
             web_enabled=_current_route_intent(context) is RouteIntent.WEB,
         )
-        text = translator.get_string("welcome_new_user", user_lang)
-    else:
-        text = translator.get_string("welcome_back", user_lang)
+
+    # t.me/<bot>?start=BRN-... : a seller can hand out a link that redeems itself.
+    start_payload = " ".join(getattr(context, "args", None) or [])
+    if _access_gate_on(context) and normalize_code(start_payload) is not None:
+        await _redeem_code(update, context, start_payload, user_lang)
+        return
+
+    if is_new and _access_gate_on(context) and not _has_full_access(context):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=translator.get_string("access_welcome", user_lang),
+            reply_markup=get_access_keyboard(translator, user_lang),
+        )
+        return
+    text = translator.get_string("welcome_new_user" if is_new else "welcome_back", user_lang)
 
     await context.bot.send_message(
         chat_id=chat_id,
         text=text,
         reply_markup=get_settings_keyboard(context, user_lang),
     )
+
+
+async def _ask_for_code(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: str) -> None:
+    translator = context.application.bot_data["translator"]
+    context.chat_data["awaiting_code"] = True
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=translator.get_string("access_prompt", lang),
+        reply_markup=ForceReply(input_field_placeholder=_CODE_PLACEHOLDER),
+    )
+
+
+async def _redeem_code(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, lang: str
+) -> None:
+    """Spend one code for this chat. The code never reaches a model or a log."""
+
+    chat_id = update.effective_chat.id
+    bot_data = context.application.bot_data
+    translator = bot_data["translator"]
+    store = bot_data.get("access_store")
+    limiter = bot_data.setdefault("access_attempts", AttemptLimiter())
+    context.chat_data.pop("awaiting_code", None)
+    if store is None:
+        return
+    if limiter.blocked(chat_id):
+        await context.bot.send_message(
+            chat_id=chat_id, text=translator.get_string("access_code_too_many", lang)
+        )
+        return
+    try:
+        until = await store.redeem(text, chat_id)
+    except Exception as exc:
+        logger.error("Access redeem failed type=%s", type(exc).__name__)
+        await context.bot.send_message(
+            chat_id=chat_id, text=translator.get_string("access_error", lang)
+        )
+        return
+    if until is None:
+        limiter.fail(chat_id)
+        logger.info("Access code rejected chat=%s", chat_id)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=translator.get_string("access_code_invalid", lang),
+            reply_markup=get_access_keyboard(translator, lang),
+        )
+        return
+    limiter.reset(chat_id)
+    context.chat_data["paid_until"] = until
+    context.chat_data["access_checked_at"] = time.time()
+    logger.info("Access code redeemed chat=%s", chat_id)
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=translator.get_string("access_granted", lang, date=_access_date(until)),
+        reply_markup=get_settings_keyboard(context, lang),
+    )
+
+
+async def code_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/code BRN-... redeems at once; a bare /code asks for it."""
+
+    if update.message is None:
+        return
+    chat_id = update.effective_chat.id
+    await _ensure_settings_loaded(context, chat_id)
+    lang = context.chat_data.get("language", "en")
+    text = " ".join(context.args or [])
+    if text.strip():
+        await _redeem_code(update, context, text, lang)
+    else:
+        await _ask_for_code(context, chat_id, lang)
 
 
 async def settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -637,6 +811,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     if action.startswith(f"{ACTION_EXPLORE_SOURCES}_"):
+        if not _has_full_access(context):
+            # An old button from before the access ran out: no web search now.
+            await query.answer(text=translator.get_string("access_locked", lang), show_alert=True)
+            return
         token = action[len(f"{ACTION_EXPLORE_SOURCES}_") :]
         exploration = source_exploration_store.pop(token, chat_id=chat_id)
         if exploration is None:
@@ -662,6 +840,21 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action == ACTION_OPEN_SETTINGS:
         await query.answer()
         await _render_settings_hub(query, context, lang)
+        return
+
+    if action == ACTION_ACCESS_ENTER:
+        await query.answer()
+        if _access_gate_on(context):
+            await _ask_for_code(context, chat_id, lang)
+        return
+
+    if action == ACTION_ACCESS_FREE:
+        await query.answer()
+        context.chat_data.pop("awaiting_code", None)
+        await query.edit_message_text(
+            text=translator.get_string("access_free_started", lang),
+            reply_markup=get_settings_keyboard(context, lang),
+        )
         return
 
     if action == ACTION_SHOW_PERSONAS:
@@ -707,6 +900,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_valid_budget(new_budget):
             await query.answer(text=translator.get_string("memory_invalid", lang))
             return
+        if _memory_step_locked(context, new_budget):
+            await query.answer(text=translator.get_string("access_locked", lang), show_alert=True)
+            return
         context.chat_data["memory_budget"] = new_budget
         if new_budget == 0:
             clear(chat_id)
@@ -738,6 +934,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _render_settings_hub(query, context, new_lang)
 
     elif action == ACTION_TOGGLE_WEB:
+        if not _has_full_access(context):
+            # query.answer() already ran above; the hint goes in the chat.
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=translator.get_string("access_locked", lang),
+                reply_markup=get_access_keyboard(translator, lang),
+            )
+            return
         context.chat_data["web_enabled"] = _current_route_intent(context) is RouteIntent.LOCAL
         await _persist_settings(
             context,
@@ -959,6 +1163,8 @@ def _document_semaphore(context: ContextTypes.DEFAULT_TYPE) -> asyncio.Semaphore
 
 async def _read_documents(
     documents: tuple[tuple[str, bytes], ...],
+    *,
+    max_chars: int | None = None,
 ) -> tuple[ExtractedDocument, ...]:
     """Extract every attached document off the event loop, bounded in time.
 
@@ -966,7 +1172,7 @@ async def _read_documents(
     instead of leaving an orphaned thread to finish on its own.
     """
 
-    max_chars = _document_char_limit()
+    max_chars = _document_char_limit() if max_chars is None else max_chars
 
     async def run() -> tuple[ExtractedDocument, ...]:
         extracted = []
@@ -1122,7 +1328,8 @@ async def fast_reply_handler(
             # attachment and the tools - splitting them dropped the file.
             user_message=_fast_user_turn(query, lang, context, images, extracted),
             system_suffix=DOCUMENT_NOTE if extracted else "",
-            allow_tools=True,
+            # Free mode is the plain chat: no pictures, no files.
+            allow_tools=_has_full_access(context),
             material=_writer_material(extracted, history),
             llm_gate=llm_semaphore,
             on_text=lambda text: _queue_latest_draft(draft_updates, strip_think(text) or ""),
@@ -1639,6 +1846,25 @@ async def worker(name: str, queue: StablePriorityQueue, app_data: dict):
 # ---------------------------------------------------------------------------#
 #                         Message Handling (Gatekeeper)                       #
 # ---------------------------------------------------------------------------#
+def _is_code_message(context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """A code is redeemed, never sent to the model: it is a credential.
+
+    After "enter code" any short message is an attempt (typos must be counted
+    and answered). Otherwise only the full ``BRN-...`` shape is: a word that
+    happens to be 16 letters long belongs to the conversation.
+    """
+
+    if looks_like_code(text):
+        return True
+    if not context.chat_data.get("awaiting_code"):
+        return False
+    if len(text) > 40 or "\n" in text.strip():
+        # A real question typed instead of a code: drop the prompt, answer it.
+        context.chat_data.pop("awaiting_code", None)
+        return False
+    return True
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     await _ensure_settings_loaded(context, chat_id)
@@ -1653,6 +1879,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if "language" not in context.chat_data:
         await start(update, context)
+        return
+
+    if _access_gate_on(context) and _is_code_message(context, message_text):
+        await _redeem_code(update, context, message_text, context.chat_data.get("language", "en"))
         return
 
     # Add message to buffer and store the latest update object
@@ -1801,7 +2031,12 @@ async def _accept_document(
     # queue, so a burst of uploads cannot pin gigabytes of file bytes in memory.
     await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
     try:
-        extracted = await _read_documents(((document.file_name or "document", payload),))
+        extracted = await _read_documents(
+            ((document.file_name or "document", payload),),
+            max_chars=_document_char_limit()
+            if _has_full_access(context)
+            else min(_document_char_limit(), FREE_DOCUMENT_CHARS),
+        )
     except DocumentError as exc:
         logger.info("Document rejected reason=%s", exc.reason)
         await update.message.reply_text(_document_error_text(translator, lang, exc.reason))
@@ -2315,6 +2550,12 @@ async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     lang = context.chat_data.get("language", "en")
     bot_data = context.application.bot_data
     translator = bot_data["translator"]
+    if not _has_full_access(context):
+        await message.reply_text(
+            translator.get_string("access_locked", lang),
+            reply_markup=get_access_keyboard(translator, lang),
+        )
+        return
     budget = bot_data["image_tool_budget"]
     prompt = clean_image_prompt(" ".join(context.args or []))
     if not prompt:
@@ -2364,6 +2605,8 @@ def _register_handlers(application) -> None:
     if application.bot_data.get("image_generator") is not None:
         # Same reason: one picture takes from ten seconds to the request timeout.
         application.add_handler(CommandHandler("image", image_command, block=False))
+    if application.bot_data.get("access_store") is not None:
+        application.add_handler(CommandHandler("code", code_command))
 
 
 async def _best_effort_cleanup(label: str, operation) -> None:
@@ -2382,6 +2625,12 @@ async def main_async() -> None:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_repo = AsyncUserSettingsRepo(SQLiteUserSettingsRepo(str(settings_path)))
     settings_path.chmod(0o600)
+    access_store = None
+    if config.SETTINGS.access_codes_enabled:
+        access_path = Path(config.SETTINGS.access_db_path).expanduser()
+        access_path.parent.mkdir(parents=True, exist_ok=True)
+        access_store = AsyncAccessStore(AccessStore(str(access_path)))
+        access_path.chmod(0o600)
     translator = Translator("translations.json")
     request_queue = StablePriorityQueue(maxsize=100)
     llm_semaphore = asyncio.Semaphore(1)
@@ -2467,6 +2716,7 @@ async def main_async() -> None:
 
     application.bot_data["translator"] = translator
     application.bot_data["settings_repo"] = settings_repo
+    application.bot_data["access_store"] = access_store
     application.bot_data["request_queue"] = request_queue
     application.bot_data["chat_locks"] = {}
     application.bot_data["llm_semaphore"] = llm_semaphore
@@ -2559,6 +2809,8 @@ async def main_async() -> None:
             ]
             if image_generator is not None:
                 commands.insert(1, BotCommand("image", "Picture from a description"))
+            if access_store is not None:
+                commands.append(BotCommand("code", "Enter an access code"))
             await application.bot.set_my_commands(commands)
         except telegram.error.TelegramError as exc:
             logger.warning("set_my_commands failed type=%s", type(exc).__name__)
@@ -2607,6 +2859,8 @@ async def main_async() -> None:
         if page_client is not None:
             await _best_effort_cleanup("page_client.close", page_client.close)
         await _best_effort_cleanup("settings_repo.close", settings_repo.close)
+        if access_store is not None:
+            await _best_effort_cleanup("access_store.close", access_store.close)
         if application_initialized:
             await _best_effort_cleanup("application.shutdown", application.shutdown)
         logger.info("Bot has been shut down.")

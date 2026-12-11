@@ -76,7 +76,19 @@
     "error_image_unavailable": "I couldn't make the picture right now. Please try again in a minute.",
     "error_image_filtered": "The image service declined this description. Try wording it differently.",
     "error_image_limit": "That's the picture limit for today. It resets tomorrow.",
-    "memory_medium": "🐎 ~{value} chars"
+    "memory_medium": "🐎 ~{value} chars",
+    "access_welcome": "👋 Hi! I'm Brainy, an AI assistant.\n\nIf you have an access code, enter it: web search, pictures, files and long memory.\nOr try it for free: a plain chat without web, with short memory.",
+    "access_button_enter": "🔑 Enter code",
+    "access_button_free": "🆓 Try for free",
+    "access_prompt": "Send your access code in reply to this message.",
+    "access_granted": "✅ Code accepted. Full access until {date}: web search, pictures, files, long memory.",
+    "access_code_invalid": "This code doesn't work: it's wrong or already used. Check it and try again.",
+    "access_code_too_many": "Too many wrong codes. Try again in 10 minutes.",
+    "access_error": "Couldn't check the code right now. Please try again in a minute.",
+    "access_free_started": "🆓 Free mode: a plain chat without web, pictures or files, with short memory. Enter a code any time with /code.",
+    "access_locked": "🔒 Available with an access code. Enter it with /code.",
+    "access_status_free": "🆓 Free mode · enter code",
+    "access_status_paid": "✅ Full access until {date}"
   },
   "es": {
     "welcome_new_user": "👋 ¡Hola! Soy Brainy — un asistente de IA gratuito con búsqueda web.\n\nEnvíame un mensaje — los mensajes de voz también funcionan. Tu configuración está abajo; toca para cambiarla.\n\n/new — empezar un chat nuevo\n/settings — abrir ajustes",
@@ -155,7 +167,19 @@
     "error_image_unavailable": "No pude crear la imagen ahora. Inténtalo de nuevo en un minuto.",
     "error_image_filtered": "El servicio de imágenes rechazó esta descripción. Prueba a formularla de otra manera.",
     "error_image_limit": "Has alcanzado el límite de imágenes de hoy. Se renueva mañana.",
-    "memory_medium": "🐎 ~{value} caracteres"
+    "memory_medium": "🐎 ~{value} caracteres",
+    "access_welcome": "👋 ¡Hola! Soy Brainy, un asistente de IA.\n\nSi tienes un código de acceso, introdúcelo: búsqueda web, imágenes, archivos y memoria larga.\nO pruébalo gratis: un chat sencillo sin web y con memoria corta.",
+    "access_button_enter": "🔑 Introducir código",
+    "access_button_free": "🆓 Probar gratis",
+    "access_prompt": "Envía tu código de acceso como respuesta a este mensaje.",
+    "access_granted": "✅ Código aceptado. Acceso completo hasta el {date}: búsqueda web, imágenes, archivos, memoria larga.",
+    "access_code_invalid": "Este código no funciona: es incorrecto o ya se usó. Revísalo e inténtalo de nuevo.",
+    "access_code_too_many": "Demasiados códigos incorrectos. Inténtalo de nuevo en 10 minutos.",
+    "access_error": "No se pudo comprobar el código ahora. Inténtalo en un minuto.",
+    "access_free_started": "🆓 Modo gratis: chat sencillo sin web, imágenes ni archivos, con memoria corta. Introduce un código cuando quieras con /code.",
+    "access_locked": "🔒 Disponible con un código de acceso. Introdúcelo con /code.",
+    "access_status_free": "🆓 Gratis · introducir código",
+    "access_status_paid": "✅ Acceso hasta el {date}"
   },
   "ru": {
     "welcome_new_user": "👋 Привет! Я Brainy — бесплатный ИИ-ассистент с веб-поиском.\n\nПросто напишите сообщение — голосовые тоже работают. Ваши настройки ниже, нажмите, чтобы изменить.\n\n/new — начать новый чат\n/settings — настройки",
@@ -234,7 +258,19 @@
     "error_image_unavailable": "Не получилось создать картинку. Попробуйте ещё раз через минуту.",
     "error_image_filtered": "Сервис картинок отклонил это описание. Попробуйте сформулировать иначе.",
     "error_image_limit": "Лимит картинок на сегодня исчерпан. Он обновится завтра.",
-    "memory_medium": "🐎 ~{value} символов"
+    "memory_medium": "🐎 ~{value} символов",
+    "access_welcome": "👋 Привет! Я Brainy — ИИ-ассистент.\n\nЕсли у вас есть код доступа — введите его: веб-поиск, картинки, файлы и длинная память.\nИли попробуйте бесплатно: обычный чат без интернета и с короткой памятью.",
+    "access_button_enter": "🔑 Ввести код",
+    "access_button_free": "🆓 Попробовать бесплатно",
+    "access_prompt": "Пришлите код доступа ответом на это сообщение.",
+    "access_granted": "✅ Код принят. Полный доступ до {date}: веб-поиск, картинки, файлы, длинная память.",
+    "access_code_invalid": "Код не подошёл: он неверный или уже использован. Проверьте и попробуйте ещё раз.",
+    "access_code_too_many": "Слишком много неверных кодов. Попробуйте через 10 минут.",
+    "access_error": "Не получилось проверить код. Попробуйте через минуту.",
+    "access_free_started": "🆓 Бесплатный режим: обычный чат без интернета, картинок и файлов, с короткой памятью. Код можно ввести в любой момент: /code.",
+    "access_locked": "🔒 Доступно с кодом доступа. Ввести код: /code.",
+    "access_status_free": "🆓 Бесплатно · ввести код",
+    "access_status_paid": "✅ Доступ до {date}"
   },
   "pt": {
     "welcome_new_user": "👋 Olá! Sou o Brainy — um assistente de IA gratuito com pesquisa na web.\n\nÉ só me enviar uma mensagem — voz também funciona. Suas configurações estão abaixo; toque para alterar.\n\n/new — começar um chat novo\n/settings — abrir configurações",
@@ -313,7 +349,19 @@
     "error_image_unavailable": "Não consegui criar a imagem agora. Tente novamente em um minuto.",
     "error_image_filtered": "O serviço de imagens recusou esta descrição. Tente descrever de outra forma.",
     "error_image_limit": "Você atingiu o limite de imagens de hoje. Ele é renovado amanhã.",
-    "memory_medium": "🐎 ~{value} caracteres"
+    "memory_medium": "🐎 ~{value} caracteres",
+    "access_welcome": "👋 Olá! Sou o Brainy, um assistente de IA.\n\nSe você tem um código de acesso, digite-o: busca na web, imagens, arquivos e memória longa.\nOu experimente grátis: um chat simples sem web e com memória curta.",
+    "access_button_enter": "🔑 Inserir código",
+    "access_button_free": "🆓 Testar grátis",
+    "access_prompt": "Envie seu código de acesso em resposta a esta mensagem.",
+    "access_granted": "✅ Código aceito. Acesso completo até {date}: busca na web, imagens, arquivos, memória longa.",
+    "access_code_invalid": "Este código não funciona: está errado ou já foi usado. Confira e tente de novo.",
+    "access_code_too_many": "Códigos errados demais. Tente de novo em 10 minutos.",
+    "access_error": "Não foi possível verificar o código agora. Tente em um minuto.",
+    "access_free_started": "🆓 Modo grátis: chat simples sem web, imagens ou arquivos, com memória curta. Digite um código quando quiser com /code.",
+    "access_locked": "🔒 Disponível com um código de acesso. Digite-o com /code.",
+    "access_status_free": "🆓 Grátis · inserir código",
+    "access_status_paid": "✅ Acesso até {date}"
   },
   "fr": {
     "welcome_new_user": "👋 Salut ! Je suis Brainy — un assistant IA gratuit avec recherche web.\n\nEnvoyez-moi simplement un message — les messages vocaux fonctionnent aussi. Vos réglages sont ci-dessous, touchez pour modifier.\n\n/new — nouveau chat\n/settings — réglages",
@@ -392,7 +440,19 @@
     "error_image_unavailable": "Je n’ai pas pu créer l’image pour le moment. Réessayez dans une minute.",
     "error_image_filtered": "Le service d’images a refusé cette description. Essayez de la formuler autrement.",
     "error_image_limit": "La limite d’images pour aujourd’hui est atteinte. Elle sera réinitialisée demain.",
-    "memory_medium": "🐎 ~{value} caractères"
+    "memory_medium": "🐎 ~{value} caractères",
+    "access_welcome": "👋 Bonjour ! Je suis Brainy, un assistant IA.\n\nSi vous avez un code d’accès, saisissez-le : recherche web, images, fichiers et longue mémoire.\nOu essayez gratuitement : un chat simple, sans web et avec une mémoire courte.",
+    "access_button_enter": "🔑 Saisir un code",
+    "access_button_free": "🆓 Essayer gratuitement",
+    "access_prompt": "Envoyez votre code d’accès en réponse à ce message.",
+    "access_granted": "✅ Code accepté. Accès complet jusqu’au {date} : recherche web, images, fichiers, longue mémoire.",
+    "access_code_invalid": "Ce code ne fonctionne pas : il est erroné ou déjà utilisé. Vérifiez-le et réessayez.",
+    "access_code_too_many": "Trop de codes erronés. Réessayez dans 10 minutes.",
+    "access_error": "Impossible de vérifier le code pour l’instant. Réessayez dans une minute.",
+    "access_free_started": "🆓 Mode gratuit : chat simple sans web, images ni fichiers, avec une mémoire courte. Saisissez un code à tout moment avec /code.",
+    "access_locked": "🔒 Disponible avec un code d’accès. Saisissez-le avec /code.",
+    "access_status_free": "🆓 Gratuit · saisir un code",
+    "access_status_paid": "✅ Accès jusqu’au {date}"
   },
   "de": {
     "welcome_new_user": "👋 Hallo! Ich bin Brainy — ein kostenloser KI-Assistent mit Websuche.\n\nSchick mir einfach eine Nachricht — Sprachnachrichten funktionieren auch. Deine Einstellungen sind unten; tippe zum Ändern.\n\n/new — neuen Chat starten\n/settings — Einstellungen",
@@ -471,7 +531,19 @@
     "error_image_unavailable": "Ich konnte das Bild gerade nicht erstellen. Bitte versuche es in einer Minute erneut.",
     "error_image_filtered": "Der Bilddienst hat diese Beschreibung abgelehnt. Versuche es mit einer anderen Formulierung.",
     "error_image_limit": "Das Bildlimit für heute ist erreicht. Morgen wird es zurückgesetzt.",
-    "memory_medium": "🐎 ~{value} Zeichen"
+    "memory_medium": "🐎 ~{value} Zeichen",
+    "access_welcome": "👋 Hallo! Ich bin Brainy, ein KI-Assistent.\n\nWenn du einen Zugangscode hast, gib ihn ein: Websuche, Bilder, Dateien und langes Gedächtnis.\nOder teste kostenlos: ein einfacher Chat ohne Web und mit kurzem Gedächtnis.",
+    "access_button_enter": "🔑 Code eingeben",
+    "access_button_free": "🆓 Kostenlos testen",
+    "access_prompt": "Schick deinen Zugangscode als Antwort auf diese Nachricht.",
+    "access_granted": "✅ Code angenommen. Voller Zugang bis {date}: Websuche, Bilder, Dateien, langes Gedächtnis.",
+    "access_code_invalid": "Dieser Code funktioniert nicht: Er ist falsch oder schon benutzt. Prüfe ihn und versuche es erneut.",
+    "access_code_too_many": "Zu viele falsche Codes. Versuche es in 10 Minuten erneut.",
+    "access_error": "Der Code konnte gerade nicht geprüft werden. Versuche es in einer Minute.",
+    "access_free_started": "🆓 Kostenloser Modus: einfacher Chat ohne Web, Bilder und Dateien, mit kurzem Gedächtnis. Einen Code jederzeit mit /code eingeben.",
+    "access_locked": "🔒 Mit einem Zugangscode verfügbar. Eingabe mit /code.",
+    "access_status_free": "🆓 Kostenlos · Code eingeben",
+    "access_status_paid": "✅ Zugang bis {date}"
   },
   "tr": {
     "welcome_new_user": "👋 Merhaba! Ben Brainy — web aramalı ücretsiz bir yapay zekâ asistanı.\n\nBana bir mesaj gönder — sesli mesajlar da çalışır. Ayarların aşağıda; değiştirmek için dokun.\n\n/new — yeni sohbet başlat\n/settings — ayarlar",
@@ -550,7 +622,19 @@
     "error_image_unavailable": "Şu anda resmi oluşturamadım. Lütfen bir dakika sonra tekrar deneyin.",
     "error_image_filtered": "Görsel servisi bu tarifi reddetti. Farklı bir şekilde ifade etmeyi deneyin.",
     "error_image_limit": "Bugünkü resim sınırına ulaştınız. Sınır yarın sıfırlanır.",
-    "memory_medium": "🐎 ~{value} karakter"
+    "memory_medium": "🐎 ~{value} karakter",
+    "access_welcome": "👋 Merhaba! Ben Brainy, bir yapay zekâ asistanıyım.\n\nErişim kodunuz varsa girin: web araması, resimler, dosyalar ve uzun hafıza.\nYa da ücretsiz deneyin: web olmadan, kısa hafızalı basit bir sohbet.",
+    "access_button_enter": "🔑 Kod gir",
+    "access_button_free": "🆓 Ücretsiz dene",
+    "access_prompt": "Erişim kodunuzu bu mesaja yanıt olarak gönderin.",
+    "access_granted": "✅ Kod kabul edildi. {date} tarihine kadar tam erişim: web araması, resimler, dosyalar, uzun hafıza.",
+    "access_code_invalid": "Bu kod çalışmıyor: yanlış ya da daha önce kullanılmış. Kontrol edip tekrar deneyin.",
+    "access_code_too_many": "Çok fazla yanlış kod. 10 dakika sonra tekrar deneyin.",
+    "access_error": "Kod şu anda kontrol edilemedi. Bir dakika sonra tekrar deneyin.",
+    "access_free_started": "🆓 Ücretsiz mod: web, resim ve dosya olmadan, kısa hafızalı basit sohbet. Kodu istediğiniz zaman /code ile girin.",
+    "access_locked": "🔒 Erişim koduyla kullanılabilir. Girmek için: /code.",
+    "access_status_free": "🆓 Ücretsiz · kod gir",
+    "access_status_paid": "✅ {date} tarihine kadar erişim"
   },
   "id": {
     "welcome_new_user": "👋 Halo! Saya Brainy — asisten AI gratis dengan pencarian web.\n\nCukup kirim pesan — pesan suara juga bisa. Pengaturan Anda ada di bawah; ketuk untuk mengubah.\n\n/new — mulai chat baru\n/settings — pengaturan",
@@ -629,6 +713,18 @@
     "error_image_unavailable": "Gambar belum bisa saya buat saat ini. Coba lagi sebentar lagi.",
     "error_image_filtered": "Layanan gambar menolak deskripsi ini. Coba gunakan kata-kata lain.",
     "error_image_limit": "Batas gambar hari ini sudah tercapai. Batas akan direset besok.",
-    "memory_medium": "🐎 ~{value} karakter"
+    "memory_medium": "🐎 ~{value} karakter",
+    "access_welcome": "👋 Halo! Saya Brainy, asisten AI.\n\nJika punya kode akses, masukkan: pencarian web, gambar, file, dan memori panjang.\nAtau coba gratis: chat biasa tanpa web dan dengan memori pendek.",
+    "access_button_enter": "🔑 Masukkan kode",
+    "access_button_free": "🆓 Coba gratis",
+    "access_prompt": "Kirim kode akses Anda sebagai balasan pesan ini.",
+    "access_granted": "✅ Kode diterima. Akses penuh hingga {date}: pencarian web, gambar, file, memori panjang.",
+    "access_code_invalid": "Kode ini tidak berlaku: salah atau sudah dipakai. Periksa lalu coba lagi.",
+    "access_code_too_many": "Terlalu banyak kode salah. Coba lagi dalam 10 menit.",
+    "access_error": "Kode belum bisa diperiksa. Coba lagi dalam satu menit.",
+    "access_free_started": "🆓 Mode gratis: chat biasa tanpa web, gambar, atau file, dengan memori pendek. Masukkan kode kapan saja dengan /code.",
+    "access_locked": "🔒 Tersedia dengan kode akses. Masukkan dengan /code.",
+    "access_status_free": "🆓 Gratis · masukkan kode",
+    "access_status_paid": "✅ Akses hingga {date}"
   }
 }

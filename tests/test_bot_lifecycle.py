@@ -70,6 +70,7 @@ def _load_bot_with_telegram_stub():
     telegram = types.ModuleType("telegram")
     telegram.__path__ = []
     telegram.BotCommand = _DummyTelegramObject
+    telegram.ForceReply = _DummyTelegramObject
     telegram.InlineKeyboardButton = _DummyTelegramObject
     telegram.InlineKeyboardMarkup = _DummyTelegramObject
     telegram.InputFile = _StubInputFile
@@ -2014,3 +2015,303 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _AccessStoreStub:
+    """The async store the bot sees, over a real SQLite store in a temp dir."""
+
+    def __init__(self, store) -> None:
+        self.store = store
+        self.lookups = 0
+        self.redeemed: list[str] = []
+
+    async def paid_until(self, chat_id: int) -> float:
+        self.lookups += 1
+        return self.store.paid_until(chat_id)
+
+    async def redeem(self, code: str, chat_id: int):
+        self.redeemed.append(code)
+        return self.store.redeem(code, chat_id)
+
+
+class _TextMessage(_Message):
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+        self.caption = None
+
+
+class AccessGateTests(unittest.IsolatedAsyncioTestCase):
+    CHAT_ID = 9001
+
+    def setUp(self) -> None:
+        import tempfile
+
+        from brainy_core.access import AccessStore
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = AccessStore(f"{self.tmp.name}/access.sqlite3")
+        self.access = _AccessStoreStub(self.store)
+        for registry in (
+            bot.user_message_buffers,
+            bot.user_last_update,
+            bot.user_job_trackers,
+            bot.user_request_snapshots,
+        ):
+            registry.pop(self.CHAT_ID, None)
+
+    def tearDown(self) -> None:
+        for registry in (
+            bot.user_message_buffers,
+            bot.user_last_update,
+            bot.user_job_trackers,
+            bot.user_request_snapshots,
+        ):
+            registry.pop(self.CHAT_ID, None)
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _context(self, *, gate: bool = True, chat_data: dict | None = None, **extra):
+        bot_data: dict[str, object] = {
+            "translator": _Translator(),
+            "access_store": self.access if gate else None,
+        }
+        bot_data.update(extra)
+        return SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"} if chat_data is None else chat_data,
+            job_queue=_JobQueue(),
+            args=[],
+            application=SimpleNamespace(bot_data=bot_data),
+        )
+
+    def _update(self, message):
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(id=self.CHAT_ID),
+            effective_user=SimpleNamespace(id=77, is_bot=False, language_code="ru"),
+            message=message,
+            edited_message=None,
+            effective_message=message,
+        )
+
+    # --- what free mode is ----------------------------------------------------
+
+    def test_without_the_gate_everything_stays_open(self) -> None:
+        context = self._context(
+            gate=False, chat_data={"web_enabled": True, "memory_budget": 150_000}
+        )
+        self.assertTrue(bot._has_full_access(context))
+        self.assertIs(bot._current_route_intent(context), bot.RouteIntent.WEB)
+        self.assertEqual(bot._current_memory_budget(context), 150_000)
+
+    def test_free_mode_has_no_web_and_short_memory(self) -> None:
+        context = self._context(chat_data={"web_enabled": True, "memory_budget": 150_000})
+        self.assertFalse(bot._has_full_access(context))
+        self.assertIs(bot._current_route_intent(context), bot.RouteIntent.LOCAL)
+        self.assertEqual(bot._current_memory_budget(context), bot.FREE_MEMORY_BUDGET)
+
+    def test_a_live_grant_opens_web_and_memory_and_an_expired_one_does_not(self) -> None:
+        import time as _time
+
+        context = self._context(
+            chat_data={
+                "web_enabled": True,
+                "memory_budget": 150_000,
+                "paid_until": _time.time() + 3600,
+            }
+        )
+        self.assertIs(bot._current_route_intent(context), bot.RouteIntent.WEB)
+        self.assertEqual(bot._current_memory_budget(context), 150_000)
+
+        context.chat_data["paid_until"] = _time.time() - 1
+        self.assertIs(bot._current_route_intent(context), bot.RouteIntent.LOCAL)
+
+    async def test_free_mode_offers_no_tools_to_the_model(self) -> None:
+        provider = _FileProvider()
+        message = _ImageMessage()
+        context = self._context()
+        context.application.bot_data.update(
+            {
+                "llm_semaphore": asyncio.Semaphore(1),
+                "inference_provider": provider,
+                "file_output_enabled": True,
+                "image_tool_budget": None,
+            }
+        )
+        update = self._update(message)
+        bot.clear(self.CHAT_ID)
+
+        async def capture_final(update_arg, text: str, **kwargs: object) -> None:
+            return None
+
+        with patch.object(bot, "send_rich", capture_final):
+            await bot.fast_reply_handler(update, context, "сделай отчёт файлом")
+
+        self.assertEqual(message.documents, [])
+        self.assertTrue(provider.requests)
+        self.assertTrue(all(not request.tools for request in provider.requests))
+
+    # --- entering a code ------------------------------------------------------
+
+    async def test_a_code_in_a_message_is_redeemed_and_never_reaches_the_model(self) -> None:
+        (code,) = self.store.create_codes(30)
+        context = self._context()
+        await bot.handle_message(self._update(_TextMessage(code)), context)
+
+        self.assertEqual(self.access.redeemed, [code])
+        self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+        self.assertEqual(context.job_queue.calls, [])
+        self.assertTrue(bot._has_full_access(context))
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_granted:ru")
+
+    async def test_a_wrong_code_is_answered_and_counted(self) -> None:
+        context = self._context()
+        for _ in range(5):
+            await bot.handle_message(self._update(_TextMessage("BRN-0000-0000-0000-0000")), context)
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_code_invalid:ru")
+
+        (code,) = self.store.create_codes(30)
+        await bot.handle_message(self._update(_TextMessage(code)), context)
+        # Five wrong codes in ten minutes: even a right one waits.
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_code_too_many:ru")
+        self.assertFalse(bot._has_full_access(context))
+        self.assertEqual(self.store.paid_until(self.CHAT_ID), 0.0)
+
+    async def test_after_enter_code_a_typo_is_an_attempt_not_a_question(self) -> None:
+        context = self._context(chat_data={"language": "ru", "awaiting_code": True})
+        await bot.handle_message(self._update(_TextMessage("BRN-12")), context)
+
+        self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_code_invalid:ru")
+
+    async def test_after_enter_code_a_long_question_goes_to_the_model(self) -> None:
+        context = self._context(chat_data={"language": "ru", "awaiting_code": True})
+        question = "а что ты умеешь делать в бесплатном режиме, расскажи подробно"
+        await bot.handle_message(self._update(_TextMessage(question)), context)
+
+        self.assertEqual(self.access.redeemed, [])
+        self.assertEqual(bot.user_message_buffers[self.CHAT_ID], [question])
+        self.assertNotIn("awaiting_code", context.chat_data)
+
+    async def test_a_sixteen_letter_word_is_conversation_not_a_code(self) -> None:
+        context = self._context()
+        await bot.handle_message(self._update(_TextMessage("ABCDEFGHJKMNPQRS")), context)
+
+        self.assertEqual(self.access.redeemed, [])
+        self.assertEqual(bot.user_message_buffers[self.CHAT_ID], ["ABCDEFGHJKMNPQRS"])
+
+    async def test_without_the_gate_a_code_shaped_message_is_ordinary_text(self) -> None:
+        context = self._context(gate=False)
+        await bot.handle_message(self._update(_TextMessage("BRN-AB12-CD34-EF56-GH78")), context)
+        self.assertEqual(self.access.redeemed, [])
+        self.assertEqual(bot.user_message_buffers[self.CHAT_ID], ["BRN-AB12-CD34-EF56-GH78"])
+
+    async def test_start_with_a_code_link_redeems_it(self) -> None:
+        (code,) = self.store.create_codes(7)
+        context = self._context(chat_data={})
+        context.args = [code]
+        await bot.start(self._update(_TextMessage("/start")), context)
+
+        self.assertEqual(self.access.redeemed, [code])
+        self.assertTrue(bot._has_full_access(context))
+
+    async def test_a_new_user_is_offered_a_code_or_the_free_mode(self) -> None:
+        context = self._context(chat_data={})
+        await bot.start(self._update(_TextMessage("/start")), context)
+
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_welcome:ru")
+
+    async def test_the_grant_is_reread_so_a_revoke_takes_effect(self) -> None:
+        self.store.grant(self.CHAT_ID, 30)
+        context = self._context(chat_data={"language": "ru"})
+        await bot._ensure_settings_loaded(context, self.CHAT_ID)
+        self.assertTrue(bot._has_full_access(context))
+
+        self.store.revoke(self.CHAT_ID)
+        context.chat_data["access_checked_at"] = 0.0
+        await bot._ensure_settings_loaded(context, self.CHAT_ID)
+        self.assertFalse(bot._has_full_access(context))
+
+    # --- locked controls ------------------------------------------------------
+
+    async def test_free_mode_cannot_turn_web_on(self) -> None:
+        context = self._context(chat_data={"language": "ru", "web_enabled": False})
+        query = _CallbackQuery(bot.ACTION_TOGGLE_WEB)
+        update = SimpleNamespace(
+            callback_query=query, effective_chat=SimpleNamespace(id=self.CHAT_ID)
+        )
+        await bot.button(update, context)
+
+        self.assertFalse(context.chat_data["web_enabled"])
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_locked:ru")
+
+    async def test_free_mode_cannot_pick_a_long_memory(self) -> None:
+        context = self._context(chat_data={"language": "ru", "memory_budget": 10_000})
+        query = _CallbackQuery(f"{bot.ACTION_SET_MEMORY}_150000")
+        answers: list[dict] = []
+
+        async def answer(**kwargs: object) -> None:
+            answers.append(kwargs)
+
+        query.answer = answer
+        update = SimpleNamespace(
+            callback_query=query, effective_chat=SimpleNamespace(id=self.CHAT_ID)
+        )
+        await bot.button(update, context)
+
+        self.assertEqual(context.chat_data["memory_budget"], 10_000)
+        self.assertEqual(answers[-1]["text"], "access_locked:ru")
+
+    async def test_free_mode_reads_shorter_documents(self) -> None:
+        seen: list[int | None] = []
+
+        async def fake_read(documents, *, max_chars=None):
+            seen.append(max_chars)
+            raise bot.DocumentError(bot.REASON_UNREADABLE)
+
+        document = SimpleNamespace(file_name="a.txt", file_size=10, mime_type="text/plain")
+
+        async def get_file():
+            async def download():
+                return bytearray(b"hello world")
+
+            return SimpleNamespace(download_as_bytearray=download)
+
+        document.get_file = get_file
+        message = _TextMessage("")
+        message.document = document
+        context = self._context()
+        context.application.bot_data["request_queue"] = None
+        with patch.object(bot, "_read_documents", fake_read):
+            await bot._accept_document(self._update(message), context, document, "ru")
+            context.chat_data["paid_until"] = 10**12
+            await bot._accept_document(self._update(message), context, document, "ru")
+
+        self.assertEqual(seen[0], bot.FREE_DOCUMENT_CHARS)
+        self.assertGreater(seen[1], bot.FREE_DOCUMENT_CHARS)
+
+    def test_the_code_command_is_registered_only_with_the_gate(self) -> None:
+        added: list[_RecordedHandler] = []
+        for gate in (False, True):
+            added.clear()
+            application = SimpleNamespace(
+                add_handler=added.append,
+                bot_data={"access_store": self.access if gate else None},
+            )
+            any_filter = _DummyFilter()
+            fake_filters = SimpleNamespace(
+                TEXT=any_filter,
+                COMMAND=any_filter,
+                VOICE=any_filter,
+                PHOTO=any_filter,
+                Document=SimpleNamespace(ALL=any_filter),
+            )
+            with (
+                patch.object(bot, "filters", fake_filters),
+                patch.object(bot, "MessageHandler", _RecordedHandler),
+                patch.object(bot, "CommandHandler", _RecordedHandler),
+                patch.object(bot, "CallbackQueryHandler", _RecordedHandler),
+            ):
+                bot._register_handlers(application)
+            callbacks = {handler.args[-1] for handler in added}
+            self.assertEqual(bot.code_command in callbacks, gate)

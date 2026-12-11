@@ -11,6 +11,18 @@ from utils import TRANSLATIONS as CONTENT_TRANSLATIONS
 TRANSLATIONS_PATH = Path(__file__).resolve().parents[1] / "translations.json"
 EXPECTED_LANGUAGES = {"de", "en", "es", "fr", "id", "pt", "ru", "tr"}
 EXPECTED_KEYS = {
+    "access_button_enter",
+    "access_button_free",
+    "access_code_invalid",
+    "access_code_too_many",
+    "access_error",
+    "access_free_started",
+    "access_granted",
+    "access_locked",
+    "access_prompt",
+    "access_status_free",
+    "access_status_paid",
+    "access_welcome",
     "change_language_button",
     "change_mode_button_text",
     "choose_your_mode",

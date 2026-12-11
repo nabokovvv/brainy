@@ -99,6 +99,10 @@ class Settings:
     serpapi_monthly_limit: int
     omnirouter_search_monthly_limit: int
     user_settings_path: str
+    # Access codes sold outside the bot. Off: everyone has everything (the old
+    # behaviour). On: a chat without a live code gets the free mode.
+    access_codes_enabled: bool
+    access_db_path: str
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -210,6 +214,10 @@ class Settings:
             user_settings_path=source.get(
                 "USER_SETTINGS_PATH", "~/.local/state/brainy/settings.sqlite3"
             ).strip(),
+            access_codes_enabled=_env_bool(source.get("ACCESS_CODES_ENABLED"), default=False),
+            access_db_path=source.get(
+                "ACCESS_DB_PATH", "~/.local/state/brainy/access.sqlite3"
+            ).strip(),
         )
 
     def validate(self, *, require_telegram: bool = False, require_web: bool | None = None) -> None:
@@ -269,6 +277,8 @@ class Settings:
             errors.append("WHISPER_MODEL must be non-empty")
         if not self.user_settings_path.strip():
             errors.append("USER_SETTINGS_PATH must be non-empty")
+        if self.access_codes_enabled and not self.access_db_path:
+            errors.append("ACCESS_DB_PATH must be non-empty when ACCESS_CODES_ENABLED is on")
         if self.whisper_backend not in {"python", "cpp", "rumble"}:
             errors.append("WHISPER_BACKEND must be 'python', 'cpp' or 'rumble'")
         if self.whisper_backend == "rumble" and not (self.rumble_python and self.rumble_script):
