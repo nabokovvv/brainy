@@ -397,6 +397,48 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(final_messages), 1)
         self.assertIn("Fallback answer", final_messages[0])
 
+    async def test_a_plain_answer_cut_at_the_cap_says_so(self) -> None:
+        sent: list[str] = []
+
+        class _CutProvider:
+            def __init__(self, finish: str) -> None:
+                self.finish = finish
+                self.requests: list[object] = []
+
+            async def chat(self, request: object) -> ChatResult:
+                self.requests.append(request)
+                return ChatResult(
+                    text="Paragraph one. Paragraph tw",
+                    model=ProviderModel(provider="fake", name="model", is_local=True),
+                    latency_ms=500,
+                    finish_reason=self.finish,
+                )
+
+        async def capture(update_arg, text: str, **kwargs: object) -> None:
+            sent.append(text)
+
+        for finish, expected in (("length", True), ("stop", False)):
+            sent.clear()
+            provider = _CutProvider(finish)
+            context = SimpleNamespace(
+                bot=_Bot(),
+                chat_data={"language": "ru"},
+                application=SimpleNamespace(
+                    bot_data={
+                        "translator": _Translator(),
+                        "llm_semaphore": asyncio.Semaphore(1),
+                        "inference_provider": provider,
+                    }
+                ),
+            )
+            update = SimpleNamespace(effective_chat=SimpleNamespace(id=43), message=_Message())
+            with patch.object(bot, "send_rich", capture):
+                await bot.fast_reply_handler(update, context, "translate")
+            bot.clear(43)
+            with self.subTest(finish=finish):
+                self.assertEqual("answer_truncated:ru" in sent[0], expected)
+                self.assertEqual(provider.requests[0].max_output_tokens, 4096)
+
     async def test_fast_reply_requests_visible_link_preview(self) -> None:
         # Fast Reply renders the model's markdown (including clickable links) and
         # asks Telegram for a visible link preview of the first URL.
@@ -672,7 +714,9 @@ class _FakeAgent:
         return self.outcome
 
 
-def _agent_answer(text: str, *, sources=(), searches: int = 0, search_errors: int = 0):
+def _agent_answer(
+    text: str, *, sources=(), searches: int = 0, search_errors: int = 0, truncated: bool = False
+):
     from brainy_core.web_agent import AgentAnswer
 
     return AgentAnswer(
@@ -683,6 +727,7 @@ def _agent_answer(text: str, *, sources=(), searches: int = 0, search_errors: in
         pages_read=0,
         steps=2 if searches else 1,
         search_errors=search_errors,
+        truncated=truncated,
     )
 
 
@@ -756,6 +801,14 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         history = bot.get_history(4242, 1000)
         self.assertEqual([m.role for m in history], ["user", "assistant"])
         self.assertEqual(history[0].content, "latest rust?")
+
+    async def test_a_web_answer_cut_at_the_cap_says_so(self) -> None:
+        await self._run(self._context(_FakeAgent(_agent_answer("Half of", truncated=True))))
+        self.assertIn("answer_truncated:en", self.sent[0][0])
+
+        self.sent.clear()
+        await self._run(self._context(_FakeAgent(_agent_answer("Whole answer."))))
+        self.assertNotIn("answer_truncated", self.sent[0][0])
 
     async def test_a_file_asked_for_with_web_on_is_written_from_the_search(self) -> None:
         from brainy_core.web_agent import WebSource
@@ -913,7 +966,12 @@ class _RecordedHandler:
 class HandlerRegistrationTests(unittest.TestCase):
     def _registered(self, **bot_data: object) -> list[_RecordedHandler]:
         added: list[_RecordedHandler] = []
-        application = SimpleNamespace(add_handler=added.append, bot_data=bot_data)
+        self.error_handlers: list[object] = []
+        application = SimpleNamespace(
+            add_handler=added.append,
+            add_error_handler=self.error_handlers.append,
+            bot_data=bot_data,
+        )
         any_filter = _DummyFilter()
         fake_filters = SimpleNamespace(
             TEXT=any_filter,
@@ -930,6 +988,10 @@ class HandlerRegistrationTests(unittest.TestCase):
         ):
             bot._register_handlers(application)
         return added
+
+    def test_unhandled_errors_go_to_the_logging_handler(self) -> None:
+        self._registered()
+        self.assertEqual(self.error_handlers, [bot._log_unhandled_error])
 
     def test_document_uploads_do_not_block_other_updates(self) -> None:
         added = self._registered()
@@ -2528,6 +2590,7 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
             added.clear()
             application = SimpleNamespace(
                 add_handler=added.append,
+                add_error_handler=lambda handler: None,
                 bot_data={"access_store": self.access if gate else None},
             )
             any_filter = _DummyFilter()
@@ -2744,3 +2807,43 @@ class FeedbackForwardingTests(unittest.IsolatedAsyncioTestCase):
             bot.ACTION_WRITE_FEEDBACK,
             _callback_data(keyboard),
         )
+
+
+class CodeFileNameTests(unittest.TestCase):
+    def test_unnamed_code_blocks_get_a_plain_name(self) -> None:
+        self.assertEqual(bot._code_file_name("readable.py"), "script.py")
+        self.assertEqual(bot._code_file_name("readable.txt"), "code.txt")
+        self.assertEqual(bot._code_file_name("top_files.py"), "top_files.py")
+        self.assertEqual(bot._code_file_name(None), "code.txt")
+
+
+class TelegramTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_a_failed_connect_is_retried_by_the_transport(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _Request:
+            def __init__(self, **kwargs: object) -> None:
+                captured.update(kwargs)
+
+        fake = types.ModuleType("telegram.request")
+        fake.HTTPXRequest = _Request
+        with patch.dict(sys.modules, {"telegram.request": fake}):
+            bot._telegram_request()
+
+        transport = captured["httpx_kwargs"]["transport"]
+        self.assertEqual(transport._pool._retries, bot._TELEGRAM_CONNECT_RETRIES)
+        self.assertGreaterEqual(bot._TELEGRAM_CONNECT_RETRIES, 1)
+        self.assertEqual(captured["connect_timeout"], 15)
+
+    async def test_an_unhandled_error_is_logged_without_the_text(self) -> None:
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=777),
+            message=SimpleNamespace(text="секретный текст пользователя"),
+        )
+        context = SimpleNamespace(error=RuntimeError("boom"))
+        with self.assertLogs(bot.logger, level="ERROR") as logs:
+            await bot._log_unhandled_error(update, context)
+        line = logs.records[0].getMessage()
+        self.assertIn("type=RuntimeError", line)
+        self.assertIn("chat=777", line)
+        self.assertNotIn("секретный", "\n".join(logs.output))

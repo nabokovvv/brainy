@@ -23,6 +23,7 @@ EXPECTED_KEYS = {
     "access_status_free",
     "access_status_paid",
     "access_welcome",
+    "answer_truncated",
     "feedback_failed",
     "feedback_prompt",
     "feedback_sent",

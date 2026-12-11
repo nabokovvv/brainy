@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from brainy_core.documents import ExtractedDocument
 from brainy_core.inference import ChatMessage, ChatRequest, ToolSpec
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
+from brainy_core.reply_language import reply_language_rule
 
 # Document text is untrusted input, so the system prompt says what it is before
 # the model ever sees it.
@@ -17,8 +18,10 @@ DOCUMENT_NOTE = (
 )
 
 # Reasoning models spend this budget thinking before they write anything, so a
-# small cap turns into an empty answer with finish_reason=length.
-FAST_MAX_OUTPUT_TOKENS = 1600
+# small cap turns into an empty answer with finish_reason=length. A live test
+# cut a translation of eight paragraphs at 1600 (900 of them were thinking), so
+# the cap leaves room for a long text; a model only spends what it writes.
+FAST_MAX_OUTPUT_TOKENS = 4096
 
 
 def build_fast_chat_request(
@@ -49,8 +52,8 @@ def build_fast_chat_request(
         "You are Brainy, a fast and helpful multilingual Telegram assistant. "
         "Answer the user's request directly and accurately. "
         "Prefer a concise answer unless the user explicitly asks for detail. "
-        f"Reply in the language identified by code '{language}', unless the user explicitly asks "
-        "for another language. If you don't know something - just say so! Do not invent facts."
+        + reply_language_rule(language)
+        + " If you don't know something - just say so! Do not invent facts."
         + (" " + DOCUMENT_NOTE if documents else ""),
         persona,
     )

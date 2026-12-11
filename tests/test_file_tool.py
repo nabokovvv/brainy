@@ -24,7 +24,7 @@ from brainy_core.inference import (
     ProviderTimeoutError,
     ToolCall,
 )
-from brainy_core.tool_agent import AgentArtifacts
+from brainy_core.tool_agent import MAX_TOOL_OUTPUT_TOKENS, AgentArtifacts
 
 MODEL = ProviderModel("stub", "stub-model", False)
 
@@ -206,7 +206,21 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         await FileToolAgent(provider, _Writer()).run("привет", "ru")
 
         self.assertEqual([spec.name for spec in provider.requests[0].tools], [TOOL_SEND_FILE])
-        self.assertEqual(provider.requests[0].max_output_tokens, 1400)
+        self.assertEqual(provider.requests[0].max_output_tokens, MAX_TOOL_OUTPUT_TOKENS)
+
+    async def test_an_answer_cut_at_the_cap_is_marked(self) -> None:
+        cut = ChatResult("Half of the answ", MODEL, 1.0, finish_reason="length")
+        from brainy_core.tool_agent import ToolAgent
+
+        def agent(result: ChatResult) -> ToolAgent:
+            return ToolAgent(_Provider(result), (), system_prompt=lambda lang: "system")
+
+        reply = await agent(cut).run("letter", "en")
+        self.assertTrue(reply.truncated)
+        self.assertEqual(reply.text, "Half of the answ")
+
+        reply = await agent(_result("ok")).run("hi", "en")
+        self.assertFalse(reply.truncated)
 
     async def test_a_provider_failure_reaches_the_caller(self) -> None:
         agent = FileToolAgent(_FailingProvider(), _Writer())

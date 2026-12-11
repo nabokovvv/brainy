@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from brainy_core.images import REASON_LIMIT, GeneratedImage, ImageError
 from brainy_core.inference import ChatMessage, InferenceProvider, ToolSpec
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
+from brainy_core.reply_language import reply_language_rule
 from brainy_core.tool_agent import (
     MAX_TOOL_OUTPUT_TOKENS,
     MAX_TOOL_STEPS,
@@ -96,9 +97,8 @@ def image_system_prompt(language: str, persona: str = DEFAULT_PERSONA) -> str:
         "in English: subject, style, colours, lighting. After the picture is delivered, "
         "reply with one short sentence - do not describe the image back to the user and do "
         "not paste the prompt. "
-        f"Reply in the language identified by code '{language}', unless the user "
-        "explicitly asks for another language. Keep the answer concise unless detail is "
-        "necessary.",
+        + reply_language_rule(language)
+        + " Keep the answer concise unless detail is necessary.",
         persona,
     )
 
@@ -143,9 +143,8 @@ def _system_prompt(language: str, persona: str, allow_images: bool) -> str:
             "You are Brainy, a fast and helpful multilingual Telegram assistant. "
             "Answer the user's request directly and accurately, and say plainly if you do "
             "not know something. "
-            f"Reply in the language identified by code '{language}', unless the user "
-            "explicitly asks for another language. Keep the answer concise unless detail "
-            "is necessary.",
+            + reply_language_rule(language)
+            + " Keep the answer concise unless detail is necessary.",
             persona,
         )
     return image_system_prompt(language, persona)

@@ -45,6 +45,7 @@ from brainy_core.inference import (
     ToolSpec,
 )
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
+from brainy_core.reply_language import reply_language_rule
 from brainy_core.tool_agent import (
     MAX_FILE_OUTPUT_TOKENS,
     MAX_TOOL_OUTPUT_TOKENS,
@@ -134,9 +135,7 @@ def file_system_prompt(language: str) -> str:
         "the user asks for a file, asks to save or export an answer as a file, or asks for a "
         "changed version of a file they sent. Do not call it for a normal answer: the chat "
         "itself is the right place for that. After the file is sent, reply with one short "
-        "sentence and do not repeat the content. "
-        f"Reply in the language identified by code '{language}', unless the user explicitly "
-        "asks for another language."
+        "sentence and do not repeat the content. " + reply_language_rule(language)
     )
 
 

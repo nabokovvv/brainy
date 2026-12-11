@@ -118,6 +118,14 @@ def _tool_messages(request) -> list[ChatMessage]:
 
 
 class WebAgentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_an_answer_cut_at_the_cap_is_marked(self) -> None:
+        cut = ChatResult("Half of the answ", MODEL, 1.0, finish_reason="length")
+        answer = await _agent(ScriptedProvider(cut)).run("long text", "en")
+        self.assertTrue(answer.truncated)
+
+        whole = await _agent(ScriptedProvider(_answer("Done."))).run("short", "en")
+        self.assertFalse(whole.truncated)
+
     async def test_answers_directly_without_touching_the_web(self) -> None:
         provider = ScriptedProvider(_answer("Привет!"))
         search = FakeSearch()

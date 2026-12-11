@@ -35,9 +35,11 @@ from brainy_core.inference import (
 MAX_TOOL_STEPS = 2
 # A reasoning model can spend a few hundred tokens thinking before it writes the
 # tool call. With too small a cap the answer arrives empty with finish_reason
-# 'length' and the tool is never used; 800 was measured to be too small.
-MAX_TOOL_OUTPUT_TOKENS = 1400
-MAX_TOOL_OUTPUT_TOKENS_RETRY = 2600
+# 'length' and the tool is never used; 800 was measured to be too small. The
+# first step is also where a long answer is written (a letter, a translation),
+# and 1400 cut one in a live test, so it gets the room of the plain chat.
+MAX_TOOL_OUTPUT_TOKENS = 4096
+MAX_TOOL_OUTPUT_TOKENS_RETRY = 8000
 # The model may think twice and call the tool on both steps; 8000 is the largest
 # cap ChatRequest accepts and was measured to be enough for a 170-line script.
 MAX_FILE_OUTPUT_TOKENS = 8000
@@ -78,6 +80,8 @@ class AgentReply:
     model_name: str = ""
     latency_ms: float = 0.0
     tool_calls: int = 0
+    # The model stopped at the output cap: the text is cut mid-way.
+    truncated: bool = False
 
 
 def parse_arguments(call: ToolCall, required: Sequence[str]) -> tuple[dict[str, object], str]:
@@ -173,6 +177,7 @@ class ToolAgent:
                     model_name=result.model.name,
                     latency_ms=(asyncio.get_running_loop().time() - started) * 1000,
                     tool_calls=calls,
+                    truncated=result.finish_reason == "length",
                 )
             messages.append(
                 ChatMessage(role="assistant", content=result.text, tool_calls=result.tool_calls)

@@ -627,6 +627,14 @@ def _reply_footer(
     )
 
 
+def _with_cut_note(text: str, truncated: bool, translator, lang: str) -> str:
+    """Say so when the model hit its output cap, instead of a silent half answer."""
+
+    if not truncated:
+        return text
+    return f"{text}\n\n{translator.get_string('answer_truncated', lang)}"
+
+
 def _capture_request_snapshot(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
@@ -1482,6 +1490,7 @@ async def fast_reply_handler(
             raise RuntimeError("Inference provider is not configured")
         drawn: tuple[GeneratedImage, ...] = ()
         files: tuple[FilePayload, ...] = ()
+        truncated = False
         history = _history_for(
             context,
             chat_id,
@@ -1516,6 +1525,7 @@ async def fast_reply_handler(
             model_name = tools_reply.model_name
             model_provider = getattr(getattr(provider, "model", None), "provider", "")
             latency_ms = tools_reply.latency_ms
+            truncated = tools_reply.truncated
         else:
             async with llm_semaphore:
                 # No tools here: the drawing tool is offered by the agent path
@@ -1537,6 +1547,7 @@ async def fast_reply_handler(
                 model_name = result.model.name
                 model_provider = result.model.provider
                 latency_ms = result.latency_ms
+                truncated = result.finish_reason == "length"
                 logger.info(
                     "Fast reply completed provider=%s model=%s latency_ms=%.1f",
                     result.model.provider,
@@ -1598,9 +1609,12 @@ async def fast_reply_handler(
         # Fast Reply is the local route: no external injection vector, so render
         # the model's markdown faithfully (bold, headings, lists, clickable links
         # and code blocks). send_rich converts CommonMark to Telegram entities.
+        shown = _with_cut_note(
+            _close_dangling_code_fence(final_answer), truncated, translator, lang
+        )
         await send_rich(
             update,
-            f"{_close_dangling_code_fence(final_answer)}\n\n{latency_badge}",
+            f"{shown}\n\n{latency_badge}",
             reply_markup=feedback_keyboard,
             link_preview_options=_visible_link_preview(_first_http_url(final_answer)),
         )
@@ -1932,7 +1946,10 @@ async def agentic_web_reply_handler(
             # wrote and attach only the URLs the agent itself recorded.
             safe_answer = sanitize_untrusted_markdown(answer_text, neutralize_plain_urls=True)
             sources = answer.sources[:_AGENT_SOURCE_LIMIT]
-            message = f"{_close_dangling_code_fence(safe_answer)}\n\n{badge}"
+            shown = _with_cut_note(
+                _close_dangling_code_fence(safe_answer), answer.truncated, translator, language
+            )
+            message = f"{shown}\n\n{badge}"
             if sources:
                 message += "\n\n" + "\n".join(
                     f"{index}. [{_display_host(source.url)}]({source.url})"
@@ -2399,6 +2416,18 @@ async def _send_with_retry(send):
     raise last_exc
 
 
+def _code_file_name(name: str | None) -> str:
+    """A long code block goes out as a file; telegramify calls an unnamed one
+    ``readable.<ext>``, which reads like a mistake to the user."""
+
+    stem, dot, extension = (name or "").rpartition(".")
+    if not dot:
+        stem, extension = name or "", "txt"
+    if stem in {"", "readable"}:
+        stem = "code" if extension == "txt" else "script"
+    return f"{stem}.{extension or 'txt'}"
+
+
 async def send_rich(update, text: str, **kwargs):
     """Deliver a model answer to Telegram using entity-based formatting.
 
@@ -2439,7 +2468,9 @@ async def send_rich(update, text: str, **kwargs):
         doc_kwargs = {k: v for k, v in send_kwargs.items() if k != "link_preview_options"}
         try:
             if box.content_type == ContentType.FILE:
-                document = InputFile(io.BytesIO(box.file_data), filename=box.file_name)
+                document = InputFile(
+                    io.BytesIO(box.file_data), filename=_code_file_name(box.file_name)
+                )
                 await _send_with_retry(
                     lambda box=box, doc_kwargs=doc_kwargs, document=document: (
                         reply_target.reply_document(
@@ -2854,7 +2885,39 @@ async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     logger.info("Image sent chat=%s latency_ms=%.0f", chat_id, image.latency_ms)
 
 
+# A live test lost a /new confirmation to one failed TLS handshake (ConnectError
+# straight out of reply_text). The transport retries a failed connect itself;
+# that is safe for every request, because nothing was sent yet.
+_TELEGRAM_CONNECT_RETRIES = 3
+
+
+def _telegram_request():
+    from telegram.request import HTTPXRequest
+
+    return HTTPXRequest(
+        connect_timeout=15,
+        read_timeout=30,
+        write_timeout=60,
+        pool_timeout=30,
+        httpx_kwargs={"transport": httpx.AsyncHTTPTransport(retries=_TELEGRAM_CONNECT_RETRIES)},
+    )
+
+
+async def _log_unhandled_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """One line per unhandled error: its type and where, never the message text."""
+
+    error = context.error
+    chat = getattr(getattr(update, "effective_chat", None), "id", None)
+    logger.error(
+        "Unhandled update error type=%s chat=%s",
+        type(error).__name__,
+        chat,
+        exc_info=(type(error), error, error.__traceback__) if error else None,
+    )
+
+
 def _register_handlers(application) -> None:
+    application.add_error_handler(_log_unhandled_error)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("settings", settings))
     application.add_handler(CommandHandler(["new", "reset"], new_chat))
@@ -2973,10 +3036,7 @@ async def main_async() -> None:
     application = (
         Application.builder()
         .token(config.TELEGRAM_TOKEN)
-        .connect_timeout(15)
-        .read_timeout(30)
-        .write_timeout(60)
-        .pool_timeout(30)
+        .request(_telegram_request())
         .job_queue(JobQueue())
         .build()
     )
