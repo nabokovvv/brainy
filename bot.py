@@ -118,7 +118,7 @@ from brainy_core.access import (
     AccessStore,
     AsyncAccessStore,
     AttemptLimiter,
-    looks_like_code,
+    find_code,
     normalize_code,
 )
 from utils import strip_think
@@ -652,7 +652,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _redeem_code(update, context, start_payload, user_lang)
         return
 
-    if is_new and _access_gate_on(context) and not _has_full_access(context):
+    if _access_gate_on(context) and not _has_full_access(context):
         await context.bot.send_message(
             chat_id=chat_id,
             text=translator.get_string("access_welcome", user_lang),
@@ -1854,7 +1854,7 @@ def _is_code_message(context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
     happens to be 16 letters long belongs to the conversation.
     """
 
-    if looks_like_code(text):
+    if find_code(text) is not None:
         return True
     if not context.chat_data.get("awaiting_code"):
         return False
@@ -1882,7 +1882,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     if _access_gate_on(context) and _is_code_message(context, message_text):
-        await _redeem_code(update, context, message_text, context.chat_data.get("language", "en"))
+        await _redeem_code(
+            update,
+            context,
+            find_code(message_text) or message_text,
+            context.chat_data.get("language", "en"),
+        )
         return
 
     # Add message to buffer and store the latest update object

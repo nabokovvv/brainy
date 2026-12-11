@@ -58,6 +58,17 @@ class CodeShapeTests(unittest.TestCase):
         self.assertFalse(looks_like_code("ABCDEFGHJKMNPQRS"))
         self.assertFalse(looks_like_code("my code is BRN-AB12-CD34-EF56-GH78 thanks"))
 
+    def test_a_code_inside_a_short_message_is_found(self) -> None:
+        from brainy_core.access import find_code
+
+        code = "BRN-AB12-CD34-EF56-GH78"
+        for text in (f"вот мой код {code}", f"{code} спасибо", f"код: {code.lower()}"):
+            with self.subTest(text=text):
+                self.assertEqual(normalize_code(find_code(text)), normalize_code(code))
+        self.assertIsNone(find_code("расскажи, что такое BRN и зачем он нужен"))
+        self.assertIsNone(find_code(f"{code} и ещё {code.replace('A', 'B')}"))
+        self.assertIsNone(find_code("x" * 200 + code))
+
     def test_codes_are_random_enough_to_never_collide_in_a_batch(self) -> None:
         self.assertEqual(len({generate_code() for _ in range(2000)}), 2000)
 

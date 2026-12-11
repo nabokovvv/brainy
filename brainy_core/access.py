@@ -65,6 +65,24 @@ def looks_like_code(text: str | None) -> bool:
     return bool(_PREFIXED.match(text or "")) and normalize_code(text) is not None
 
 
+_EMBEDDED = re.compile(
+    r"(?<![0-9A-Za-z])BRN[\s\-_]*(?:[0-9A-Za-z][\s\-_]?){16}(?![0-9A-Za-z])", re.IGNORECASE
+)
+# "вот мой код BRN-..." is a code message; a long text that quotes a code is not.
+MAX_CODE_MESSAGE_CHARS = 120
+
+
+def find_code(text: str | None) -> str | None:
+    """The one code in a short message, e.g. "my code: BRN-AB12-...", else ``None``."""
+
+    if not text or len(text) > MAX_CODE_MESSAGE_CHARS:
+        return None
+    found = [match.group(0) for match in _EMBEDDED.finditer(text)]
+    if len(found) != 1 or normalize_code(found[0]) is None:
+        return None
+    return found[0]
+
+
 def generate_code() -> str:
     raw = "".join(secrets.choice(_ALPHABET) for _ in range(CODE_LENGTH))
     groups = "-".join(raw[index : index + 4] for index in range(0, CODE_LENGTH, 4))

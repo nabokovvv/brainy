@@ -2193,6 +2193,21 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.user_message_buffers[self.CHAT_ID], [question])
         self.assertNotIn("awaiting_code", context.chat_data)
 
+    async def test_a_code_inside_a_sentence_is_redeemed(self) -> None:
+        (code,) = self.store.create_codes(30)
+        context = self._context()
+        await bot.handle_message(self._update(_TextMessage(f"вот мой код {code}")), context)
+
+        self.assertEqual(self.access.redeemed, [code])
+        self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+        self.assertTrue(bot._has_full_access(context))
+
+    async def test_a_returning_chat_without_access_is_shown_the_way_in(self) -> None:
+        context = self._context(chat_data={"language": "ru"})
+        await bot.start(self._update(_TextMessage("/start")), context)
+
+        self.assertEqual(context.bot.sent[-1][1]["text"], "access_welcome:ru")
+
     async def test_a_sixteen_letter_word_is_conversation_not_a_code(self) -> None:
         context = self._context()
         await bot.handle_message(self._update(_TextMessage("ABCDEFGHJKMNPQRS")), context)
