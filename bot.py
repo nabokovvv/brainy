@@ -898,21 +898,25 @@ def _document_char_limit() -> int:
     return _LOCAL_DOCUMENT_CHARS if config.DOCUMENT_LLM == "local" else MAX_TEXT_CHARS
 
 
-async def _read_documents(
-    context: ContextTypes.DEFAULT_TYPE,
-    documents: tuple[tuple[str, bytes], ...],
-) -> tuple[ExtractedDocument, ...]:
-    """Extract every attached document off the event loop, bounded in time.
-
-    The deadline is handed to the parser so it stops at the next page or row
-    instead of leaving an orphaned thread to finish on its own; one document is
-    parsed at a time because the machine also serves the local model.
-    """
+def _document_semaphore(context: ContextTypes.DEFAULT_TYPE) -> asyncio.Semaphore:
+    """One upload at a time: the machine also serves the local model."""
 
     semaphore = context.application.bot_data.get("document_semaphore")
     if semaphore is None:
         semaphore = asyncio.Semaphore(1)
         context.application.bot_data["document_semaphore"] = semaphore
+    return semaphore
+
+
+async def _read_documents(
+    documents: tuple[tuple[str, bytes], ...],
+) -> tuple[ExtractedDocument, ...]:
+    """Extract every attached document off the event loop, bounded in time.
+
+    The deadline is handed to the parser so it stops at the next page or row
+    instead of leaving an orphaned thread to finish on its own.
+    """
+
     max_chars = _document_char_limit()
 
     async def run() -> tuple[ExtractedDocument, ...]:
@@ -930,11 +934,10 @@ async def _read_documents(
             )
         return tuple(extracted)
 
-    async with semaphore:
-        try:
-            return await asyncio.wait_for(run(), timeout=_DOCUMENT_EXTRACT_SECONDS + 5)
-        except TimeoutError:
-            raise DocumentError(REASON_UNREADABLE) from None
+    try:
+        return await asyncio.wait_for(run(), timeout=_DOCUMENT_EXTRACT_SECONDS + 5)
+    except TimeoutError:
+        raise DocumentError(REASON_UNREADABLE) from None
 
 
 def _document_error_text(translator, lang: str, reason: str) -> str:
@@ -1587,6 +1590,19 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text(translator.get_string("error_document_too_large", lang))
         return
 
+    # This handler does not block other updates, so uploads arrive concurrently.
+    # The file is downloaded inside the same lock that guards parsing: otherwise
+    # every waiting upload would already hold its bytes in memory.
+    async with _document_semaphore(context):
+        await _accept_document(update, context, document, lang)
+
+
+async def _accept_document(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, document, lang: str
+) -> None:
+    chat_id = update.effective_chat.id
+    translator = context.application.bot_data["translator"]
+
     try:
         telegram_file = await document.get_file()
         payload = bytes(await telegram_file.download_as_bytearray())
@@ -1632,7 +1648,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
     # queue, so a burst of uploads cannot pin gigabytes of file bytes in memory.
     await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
     try:
-        extracted = await _read_documents(context, ((document.file_name or "document", payload),))
+        extracted = await _read_documents(((document.file_name or "document", payload),))
     except DocumentError as exc:
         logger.info("Document rejected reason=%s", exc.reason)
         await update.message.reply_text(_document_error_text(translator, lang, exc.reason))

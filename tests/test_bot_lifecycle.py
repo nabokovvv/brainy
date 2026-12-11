@@ -4,6 +4,7 @@ import asyncio
 import base64
 import importlib
 import sys
+import threading
 import time
 import types
 import unittest
@@ -948,6 +949,38 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         deadline = extract.call_args.kwargs["deadline"]
         self.assertIsInstance(deadline, float)
         self.assertGreater(deadline, time.monotonic())
+
+    async def test_one_upload_is_downloaded_and_parsed_at_a_time(self) -> None:
+        context = self._context(_CapturingProvider())
+        parsing = threading.Event()
+        release = threading.Event()
+        downloads: list[str] = []
+
+        class _TrackedDocument(_Document):
+            def __init__(self, tag: str) -> None:
+                super().__init__(b"%PDF")
+                self.tag = tag
+
+            async def get_file(self) -> _DocumentFile:
+                downloads.append(self.tag)
+                return await super().get_file()
+
+        def slow_extract(payload: bytes, filename: str, **kwargs: object):
+            parsing.set()
+            release.wait(5)
+            return self._extracted()
+
+        with patch.object(bot, "extract_document", side_effect=slow_extract):
+            first = asyncio.create_task(self._send_document(context, _TrackedDocument("first")))
+            await asyncio.to_thread(parsing.wait, 5)
+            second = asyncio.create_task(self._send_document(context, _TrackedDocument("second")))
+            await asyncio.sleep(0.05)
+            downloaded_while_first_was_parsing = list(downloads)
+            release.set()
+            await asyncio.gather(first, second)
+
+        self.assertEqual(downloaded_while_first_was_parsing, ["first"])
+        self.assertEqual(downloads, ["first", "second"])
 
     async def test_upload_without_caption_uses_the_default_question(self) -> None:
         context = self._context(_CapturingProvider())
