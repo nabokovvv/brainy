@@ -1705,7 +1705,7 @@ async def grounded_web_reply_handler(
             seconds=elapsed_s,
             model_name=result.model.name,
         )
-        top_citations = synthesizer.select_citations(bundle, 3)
+        top_citations = synthesizer.select_citations(bundle, 3, answer=answer_text, question=query)
 
         # The chunk text is still untrusted web content, so sanitize the model
         # output (strip any links it echoed) before attaching the app-trusted

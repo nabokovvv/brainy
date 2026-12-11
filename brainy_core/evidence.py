@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Sequence
 from urllib.parse import urlparse
 
+from brainy_core.citations import rank_sources
 from brainy_core.inference import ChatMessage, ChatRequest, InferenceProvider
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.search import SearchProvider, SearchQuery, SearchResult
@@ -196,9 +197,16 @@ class GroundedSynthesizer:
         )
 
     @staticmethod
-    def select_citations(bundle: EvidenceBundle, limit: int = 3) -> tuple[Evidence, ...]:
+    def select_citations(
+        bundle: EvidenceBundle, limit: int = 3, answer: str = "", question: str = ""
+    ) -> tuple[Evidence, ...]:
+        """Up to ``limit`` sources, the ones the answer rests on first, one per site."""
+
         ordered = sorted(bundle.items, key=lambda item: item.rank)
-        return tuple(ordered[:limit])
+        picked = rank_sources(
+            [(item.canonical_url, item.text) for item in ordered], answer, question
+        )
+        return tuple(ordered[index] for index in picked[:limit])
 
     async def synthesize(self, query: str, language: str, bundle: EvidenceBundle) -> GroundedAnswer:
         """Non-streaming convenience: providers without stream_chat use this."""
@@ -207,7 +215,7 @@ class GroundedSynthesizer:
         answer = re.sub(r"<think>.*?</think>", "", result.text, flags=re.S | re.I).strip()
         if not answer:
             raise ValueError("synthesis returned an empty answer")
-        citations = self.select_citations(bundle)
+        citations = self.select_citations(bundle, answer=answer, question=query)
         return GroundedAnswer(answer, tuple(c.evidence_id for c in citations), citations)
 
 

@@ -16,7 +16,8 @@ Everything a tool returns is untrusted web content. Three rules keep it containe
   user wrote themselves, so text injected into a page cannot make it call an
   arbitrary address with conversation content in the query string;
 - source links come from ``AgentAnswer.sources``, which only this module fills;
-  the caller strips any link the model wrote into the answer;
+  the caller strips any link the model wrote into the answer. They are the pages
+  whose text backs the answer (its figures first), one link per site;
 - tool errors handed to the model are fixed strings, never provider details.
 """
 
@@ -41,6 +42,7 @@ from brainy_core.inference import (
     ToolCall,
     ToolSpec,
 )
+from brainy_core.citations import rank_sources, site
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.reply_language import reply_language_rule
 from brainy_core.search import SearchProvider, SearchQuery
@@ -173,6 +175,7 @@ class _Run:
 
     def __init__(self, language: str, user_texts: Sequence[str], question: str = "") -> None:
         self.language = language
+        self.question = question
         self.question_terms = _terms(question)
         self.searches = 0
         self.search_errors = 0
@@ -184,6 +187,8 @@ class _Run:
         self._read: list[str] = []
         # Pages a search read by itself; the model may still read_page them in full.
         self._skimmed: list[str] = []
+        # What the model was shown from each source: title, snippet, excerpt, page.
+        self._seen: dict[str, list[str]] = {}
         self._allowed: set[str] = set()
         for text in user_texts:
             for match in _USER_URL.findall(text):
@@ -191,7 +196,7 @@ class _Run:
                 if key:
                     self._allowed.add(key)
 
-    def remember_result(self, url: str, title: str) -> int:
+    def remember_result(self, url: str, title: str, snippet: str = "") -> int:
         """Register a search result and return its stable 1-based number."""
 
         key = _url_key(url)
@@ -200,7 +205,11 @@ class _Run:
             self._urls[key] = url
             self._titles[key] = title
         self._allowed.add(key)
+        self._saw(key, f"{title} {snippet}")
         return self._order.index(key) + 1
+
+    def _saw(self, key: str, text: str) -> None:
+        self._seen.setdefault(key, []).append(text)
 
     def is_allowed(self, url: str) -> bool:
         return _url_key(url) in self._allowed
@@ -211,16 +220,17 @@ class _Run:
     def was_skimmed(self, url: str) -> bool:
         return _url_key(url) in self._skimmed
 
-    def mark_skimmed(self, url: str) -> None:
+    def mark_skimmed(self, url: str, excerpt: str = "") -> None:
         key = _url_key(url)
         if key in self._urls and key not in self._skimmed:
             self._skimmed.append(key)
+            self._saw(key, excerpt)
 
     @property
     def pages_read(self) -> int:
         return len({*self._read, *self._skimmed})
 
-    def mark_read(self, url: str) -> None:
+    def mark_read(self, url: str, text: str = "") -> None:
         key = _url_key(url)
         if key not in self._urls:
             self._order.append(key)
@@ -228,14 +238,24 @@ class _Run:
             self._titles[key] = urlsplit(url).hostname or url
         if key not in self._read:
             self._read.append(key)
+            self._saw(key, text)
 
-    def sources(self) -> tuple[WebSource, ...]:
-        """Pages that were actually read first, then the rest in result order."""
+    def sources(self, answer: str = "") -> tuple[WebSource, ...]:
+        """The sources the answer rests on, best first, one per site.
+
+        Without evidence the order is: pages read in full, skimmed pages, the
+        other results. ``rank_sources`` keeps only sources holding a figure of
+        the answer when there is one, and puts the best-matching first.
+        """
 
         opened = [*self._read, *(key for key in self._skimmed if key not in self._read)]
         ordered = [*opened, *(key for key in self._order if key not in opened)]
+        picked = rank_sources(
+            [(key, " ".join(self._seen.get(key, ()))) for key in ordered], answer, self.question
+        )
         return tuple(
-            WebSource(self._urls[key], self._titles[key], key in opened) for key in ordered
+            WebSource(self._urls[ordered[i]], self._titles[ordered[i]], ordered[i] in opened)
+            for i in picked
         )
 
 
@@ -366,7 +386,7 @@ class WebAgent:
         return AgentAnswer(
             text=text,
             model=model,
-            sources=run.sources(),
+            sources=run.sources(text),
             searches=run.searches,
             pages_read=run.pages_read,
             steps=steps,
@@ -482,7 +502,10 @@ class WebAgent:
             return _SEARCH_UNAVAILABLE
         if not results:
             return "No results for this query. Try a different query."
-        numbers = [run.remember_result(result.canonical_url, result.title) for result in results]
+        numbers = [
+            run.remember_result(result.canonical_url, result.title, _clip(result.snippet, 320))
+            for result in results
+        ]
         excerpts = await self._skim(results, run, request.query, on_progress)
         blocks = []
         for number, result in zip(numbers, results):
@@ -511,7 +534,7 @@ class WebAgent:
         hosts: set[str] = set()
         for result in results:
             url = result.canonical_url
-            host = (urlsplit(url).hostname or "").lower()
+            host = site(url) if urlsplit(url).hostname else ""
             if (
                 not host
                 or host in hosts
@@ -534,7 +557,7 @@ class WebAgent:
         for url, chunks in zip(picked, loaded):
             excerpt = _relevant_excerpt(chunks, terms, self._auto_read_chars)
             if excerpt:
-                run.mark_skimmed(url)
+                run.mark_skimmed(url, excerpt)
                 excerpts[_url_key(url)] = excerpt
         return excerpts
 
@@ -575,8 +598,9 @@ class WebAgent:
         ).strip()
         if not text:
             return _PAGE_UNAVAILABLE
-        run.mark_read(url)
-        return _clip(text, self._page_chars)
+        shown = _clip(text, self._page_chars)
+        run.mark_read(url, shown)
+        return shown
 
 
 def _clip(text: str, limit: int) -> str:

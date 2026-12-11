@@ -309,11 +309,73 @@ class WebAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_message.tool_call_id, "c1")
         self.assertIn("[1] Rust 1.99 released", tool_message.content)
         self.assertIn("URL: https://blog.example.org/rust-199", tool_message.content)
+        # "1.99" is only in the first result, so the second is not shown under the answer.
         self.assertEqual(
-            [source.url for source in answer.sources],
-            ["https://blog.example.org/rust-199", "https://example.com/releases"],
+            [source.url for source in answer.sources], ["https://blog.example.org/rust-199"]
         )
         self.assertFalse(any(source.read for source in answer.sources))
+
+    async def test_sources_are_the_pages_the_answer_figure_came_from_one_per_site(self) -> None:
+        search = FakeSearch(
+            results=(
+                SearchResult("Евро подорожал", "https://news.example.com/eur", "Рынок.", 1, "f"),
+                SearchResult("Ещё о евро", "https://www.news.example.com/eur-2", "Рынок.", 2, "f"),
+                SearchResult("Курсы ЦБ", "https://cbr.example.ru/daily", "Курсы валют.", 3, "f"),
+                SearchResult("Портал", "https://fin.example.net/eur", "Динамика.", 4, "f"),
+            )
+        )
+        pages = PagesByUrl(
+            {
+                "https://news.example.com/eur": ["Курс евро на бирже 11.12.2026 — 92,70 рубля."],
+                "https://www.news.example.com/eur-2": ["Курс евро 11.12.2026: 90,0556 по ЦБ."],
+                "https://cbr.example.ru/daily": ["Официальный курс на 11.12.2026: евро 90,0556."],
+            }
+        )
+        provider = ScriptedProvider(
+            _calls(_search_call("курс евро ЦБ")),
+            _answer("Официальный курс евро на 11.12.2026 — 90,0556 рубля."),
+        )
+        agent = WebAgent(provider, search, page_loader=pages.load, auto_read_pages=3)
+
+        answer = await agent.run("Курс евро ЦБ?", "ru")
+
+        # The date is on every page and proves nothing; the rate is on two pages.
+        # The news site's second page held it but is not read (one page per site),
+        # and the news site's first page held a different figure.
+        self.assertEqual([s.url for s in answer.sources], ["https://cbr.example.ru/daily"])
+
+    async def test_a_figure_seen_only_in_a_snippet_still_picks_its_source(self) -> None:
+        search = FakeSearch(
+            results=(
+                SearchResult("Новости", "https://news.example.com/eur", "Евро растёт.", 1, "f"),
+                SearchResult("Курсы", "https://banki.example.by/eur", "ЦБ: евро 90,0556.", 2, "f"),
+            )
+        )
+        provider = ScriptedProvider(_calls(_search_call("курс евро")), _answer("Евро — 90,0556."))
+
+        answer = await _agent(provider, search).run("Курс евро?", "ru")
+
+        self.assertEqual([s.url for s in answer.sources], ["https://banki.example.by/eur"])
+
+    async def test_an_answer_without_figures_keeps_all_sources_best_matching_first(self) -> None:
+        search = FakeSearch(
+            results=(
+                SearchResult("Погода", "https://a.example/1", "Дожди.", 1, "f"),
+                SearchResult("Гутерриш", "https://b.example/2", "Генсек ООН Гутерриш.", 2, "f"),
+                SearchResult("ООН", "https://a.example/3", "Ещё страница сайта A.", 3, "f"),
+            )
+        )
+        provider = ScriptedProvider(
+            _calls(_search_call("генсек ООН")), _answer("Генсек ООН — Антониу Гутерриш.")
+        )
+
+        answer = await _agent(provider, search).run("Кто генсек ООН?", "ru")
+
+        # Nothing is dropped on words alone; the page with "Гутерриш" comes first,
+        # and site A appears once.
+        self.assertEqual(
+            [s.url for s in answer.sources], ["https://b.example/2", "https://a.example/1"]
+        )
 
     async def test_read_page_loads_a_returned_url_and_ranks_it_first(self) -> None:
         provider = ScriptedProvider(
