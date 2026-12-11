@@ -65,7 +65,13 @@
     "memory_large": "🐢 ~10000 characters",
     "memory_invalid": "Unknown memory setting.",
     "memory_set": "Memory: {memory_label}",
-    "image_no_caption_prompt": "Describe what you see in this image."
+    "image_no_caption_prompt": "Describe what you see in this image.",
+    "document_no_caption_prompt": "Summarise this document and point out anything important.",
+    "error_document_too_large": "That file is too large. Please send one under 20 MB.",
+    "error_document_unsupported": "I can't read this file type yet. Supported:",
+    "error_document_unreadable": "I couldn't read that file. It may be damaged or password-protected.",
+    "error_document_needs_ocr": "This PDF has no text layer — it looks like a scan. Text-based PDFs work.",
+    "error_document_password": "This document is password-protected. Please remove the password and resend."
   },
   "es": {
     "welcome_new_user": "👋 ¡Hola! Soy Brainy — un asistente de IA gratuito con búsqueda web.\n\nEnvíame un mensaje — los mensajes de voz también funcionan. Tu configuración está abajo; toca para cambiarla.\n\n/new — empezar un chat nuevo\n/settings — abrir ajustes",
@@ -133,7 +139,13 @@
     "memory_large": "🐢 ~10000 caracteres",
     "memory_invalid": "Configuración de memoria desconocida.",
     "memory_set": "Memoria: {memory_label}",
-    "image_no_caption_prompt": "Describe lo que ves en esta imagen."
+    "image_no_caption_prompt": "Describe lo que ves en esta imagen.",
+    "document_no_caption_prompt": "Resume este documento y señala lo importante.",
+    "error_document_too_large": "El archivo es demasiado grande. Envía uno de menos de 20 MB.",
+    "error_document_unsupported": "Todavía no puedo leer este tipo de archivo. Admitidos:",
+    "error_document_unreadable": "No pude leer el archivo. Puede estar dañado o protegido con contraseña.",
+    "error_document_needs_ocr": "Este PDF no tiene capa de texto: parece un escaneo. Los PDF con texto sí funcionan.",
+    "error_document_password": "El documento está protegido con contraseña. Quítala y envíalo de nuevo."
   },
   "ru": {
     "welcome_new_user": "👋 Привет! Я Brainy — бесплатный ИИ-ассистент с веб-поиском.\n\nПросто напишите сообщение — голосовые тоже работают. Ваши настройки ниже, нажмите, чтобы изменить.\n\n/new — начать новый чат\n/settings — настройки",
@@ -201,7 +213,13 @@
     "memory_large": "🐢 ~10000 символов",
     "memory_invalid": "Неизвестная настройка памяти.",
     "memory_set": "Память: {memory_label}",
-    "image_no_caption_prompt": "Опиши, что ты видишь на этом изображении."
+    "image_no_caption_prompt": "Опиши, что ты видишь на этом изображении.",
+    "document_no_caption_prompt": "Сделай выжимку по документу и отметь важное.",
+    "error_document_too_large": "Файл слишком большой. Пришлите файл до 20 МБ.",
+    "error_document_unsupported": "Такой тип файла я пока не читаю. Поддерживаются:",
+    "error_document_unreadable": "Не удалось прочитать файл. Возможно, он повреждён или защищён паролем.",
+    "error_document_needs_ocr": "В этом PDF нет текстового слоя — похоже на скан. Работают PDF с текстом.",
+    "error_document_password": "Документ защищён паролем. Снимите пароль и пришлите снова."
   },
   "pt": {
     "welcome_new_user": "👋 Olá! Sou o Brainy — um assistente de IA gratuito com pesquisa na web.\n\nÉ só me enviar uma mensagem — voz também funciona. Suas configurações estão abaixo; toque para alterar.\n\n/new — começar um chat novo\n/settings — abrir configurações",
@@ -269,7 +287,13 @@
     "memory_large": "🐢 ~10000 caracteres",
     "memory_invalid": "Configuração de memória desconhecida.",
     "memory_set": "Memória: {memory_label}",
-    "image_no_caption_prompt": "Descreva o que você vê nesta imagem."
+    "image_no_caption_prompt": "Descreva o que você vê nesta imagem.",
+    "document_no_caption_prompt": "Resuma este documento e destaque o que é importante.",
+    "error_document_too_large": "O arquivo é grande demais. Envie um com menos de 20 MB.",
+    "error_document_unsupported": "Ainda não consigo ler este tipo de arquivo. Aceitos:",
+    "error_document_unreadable": "Não consegui ler o arquivo. Ele pode estar danificado ou protegido por senha.",
+    "error_document_needs_ocr": "Este PDF não tem camada de texto — parece uma digitalização. PDFs com texto funcionam.",
+    "error_document_password": "O documento está protegido por senha. Remova a senha e envie novamente."
   },
   "fr": {
     "welcome_new_user": "👋 Salut ! Je suis Brainy — un assistant IA gratuit avec recherche web.\n\nEnvoyez-moi simplement un message — les messages vocaux fonctionnent aussi. Vos réglages sont ci-dessous, touchez pour modifier.\n\n/new — nouveau chat\n/settings — réglages",
@@ -337,7 +361,13 @@
     "memory_large": "🐢 ~10000 caractères",
     "memory_invalid": "Paramètre de mémoire inconnu.",
     "memory_set": "Mémoire : {memory_label}",
-    "image_no_caption_prompt": "Décris ce que tu vois sur cette image."
+    "image_no_caption_prompt": "Décris ce que tu vois sur cette image.",
+    "document_no_caption_prompt": "Résume ce document et signale ce qui est important.",
+    "error_document_too_large": "Ce fichier est trop volumineux. Envoyez-en un de moins de 20 Mo.",
+    "error_document_unsupported": "Je ne lis pas encore ce type de fichier. Formats acceptés :",
+    "error_document_unreadable": "Je n’ai pas pu lire ce fichier. Il est peut-être endommagé ou protégé par un mot de passe.",
+    "error_document_needs_ocr": "Ce PDF n’a pas de couche texte — on dirait un scan. Les PDF avec du texte fonctionnent.",
+    "error_document_password": "Ce document est protégé par un mot de passe. Retirez-le et renvoyez le fichier."
   },
   "de": {
     "welcome_new_user": "👋 Hallo! Ich bin Brainy — ein kostenloser KI-Assistent mit Websuche.\n\nSchick mir einfach eine Nachricht — Sprachnachrichten funktionieren auch. Deine Einstellungen sind unten; tippe zum Ändern.\n\n/new — neuen Chat starten\n/settings — Einstellungen",
@@ -405,7 +435,13 @@
     "memory_large": "🐢 ~10000 Zeichen",
     "memory_invalid": "Unbekannte Speichereinstellung.",
     "memory_set": "Speicher: {memory_label}",
-    "image_no_caption_prompt": "Beschreibe, was du auf diesem Bild siehst."
+    "image_no_caption_prompt": "Beschreibe, was du auf diesem Bild siehst.",
+    "document_no_caption_prompt": "Fasse dieses Dokument zusammen und nenne das Wichtige.",
+    "error_document_too_large": "Die Datei ist zu groß. Bitte sende eine Datei unter 20 MB.",
+    "error_document_unsupported": "Diesen Dateityp kann ich noch nicht lesen. Unterstützt:",
+    "error_document_unreadable": "Ich konnte die Datei nicht lesen. Sie ist vielleicht beschädigt oder passwortgeschützt.",
+    "error_document_needs_ocr": "Dieses PDF hat keine Textebene — es sieht wie ein Scan aus. PDFs mit Text funktionieren.",
+    "error_document_password": "Das Dokument ist passwortgeschützt. Entferne das Passwort und sende es erneut."
   },
   "tr": {
     "welcome_new_user": "👋 Merhaba! Ben Brainy — web aramalı ücretsiz bir yapay zekâ asistanı.\n\nBana bir mesaj gönder — sesli mesajlar da çalışır. Ayarların aşağıda; değiştirmek için dokun.\n\n/new — yeni sohbet başlat\n/settings — ayarlar",
@@ -473,7 +509,13 @@
     "memory_large": "🐢 ~10000 karakter",
     "memory_invalid": "Bilinmeyen bellek ayarı.",
     "memory_set": "Bellek: {memory_label}",
-    "image_no_caption_prompt": "Bu görselde ne gördüğünü anlat."
+    "image_no_caption_prompt": "Bu görselde ne gördüğünü anlat.",
+    "document_no_caption_prompt": "Bu belgeyi özetle ve önemli noktaları belirt.",
+    "error_document_too_large": "Dosya çok büyük. Lütfen 20 MB’ın altında bir dosya gönderin.",
+    "error_document_unsupported": "Bu dosya türünü henüz okuyamıyorum. Desteklenenler:",
+    "error_document_unreadable": "Dosyayı okuyamadım. Bozuk veya parola korumalı olabilir.",
+    "error_document_needs_ocr": "Bu PDF’de metin katmanı yok — taranmış görünüyor. Metinli PDF’ler çalışır.",
+    "error_document_password": "Belge parola korumalı. Parolayı kaldırıp tekrar gönderin."
   },
   "id": {
     "welcome_new_user": "👋 Halo! Saya Brainy — asisten AI gratis dengan pencarian web.\n\nCukup kirim pesan — pesan suara juga bisa. Pengaturan Anda ada di bawah; ketuk untuk mengubah.\n\n/new — mulai chat baru\n/settings — pengaturan",
@@ -541,6 +583,12 @@
     "memory_large": "🐢 ~10000 karakter",
     "memory_invalid": "Pengaturan memori tidak dikenal.",
     "memory_set": "Memori: {memory_label}",
-    "image_no_caption_prompt": "Jelaskan apa yang kamu lihat di gambar ini."
+    "image_no_caption_prompt": "Jelaskan apa yang kamu lihat di gambar ini.",
+    "document_no_caption_prompt": "Ringkas dokumen ini dan tandai hal penting.",
+    "error_document_too_large": "Berkas terlalu besar. Kirim berkas di bawah 20 MB.",
+    "error_document_unsupported": "Jenis berkas ini belum bisa saya baca. Didukung:",
+    "error_document_unreadable": "Berkas tidak bisa saya baca. Mungkin rusak atau dilindungi kata sandi.",
+    "error_document_needs_ocr": "PDF ini tidak punya lapisan teks — sepertinya hasil pindai. PDF berteks tetap bisa.",
+    "error_document_password": "Dokumen dilindungi kata sandi. Hapus kata sandi lalu kirim ulang."
   }
 }

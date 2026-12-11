@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import sys
+import time
 import types
 import unittest
 from types import SimpleNamespace
@@ -420,7 +422,9 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
         request = bot.Request(update, context, 7, "question", "ru", RouteIntent.LOCAL)
         await queue.put(1, request)
 
-        async def fake_handler(update, context, query, *, language=None, images=()) -> None:
+        async def fake_handler(
+            update, context, query, *, language=None, images=(), documents=()
+        ) -> None:
             captured.append(language)
             called.set()
 
@@ -799,6 +803,315 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
         self.assertEqual(seen, [("news?", "ru")])
+
+
+class _DocumentFile:
+    def __init__(self, payload: bytes, *, fail: bool = False) -> None:
+        self.payload = payload
+        self.fail = fail
+
+    async def download_as_bytearray(self) -> bytearray:
+        if self.fail:
+            raise RuntimeError("download failed")
+        return bytearray(self.payload)
+
+
+class _Document:
+    def __init__(
+        self, payload: bytes = b"", *, size: int | None = None, fail: bool = False
+    ) -> None:
+        self.payload = payload
+        self.file_size = size if size is not None else len(payload)
+        self.file_name = "report.pdf"
+        self.mime_type = "application/pdf"
+        self.fail = fail
+
+    async def get_file(self) -> _DocumentFile:
+        return _DocumentFile(self.payload, fail=self.fail)
+
+
+class _DocumentMessage(_Message):
+    def __init__(self, document: _Document, caption: str | None = None) -> None:
+        super().__init__()
+        self.document = document
+        self.caption = caption
+
+
+class _CapturingProvider:
+    def __init__(self, *, is_local: bool = False, text: str = "Ok.") -> None:
+        self.requests: list[object] = []
+        self._text = text
+        self.model = ProviderModel(provider="fake", name="model", is_local=is_local)
+
+    async def stream_chat(self, request: object):
+        self.requests.append(request)
+        yield ChatStreamEvent(result=ChatResult(text=self._text, model=self.model, latency_ms=10))
+
+
+class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
+    """Uploads are parsed in the handler and only bounded text enters the queue."""
+
+    def setUp(self) -> None:
+        bot.clear(4343)
+        self.addCleanup(bot.clear, 4343)
+
+    def _context(self, provider: object, *, local_provider: object = None):
+        bot_data: dict[str, object] = {
+            "translator": _Translator(),
+            "llm_semaphore": asyncio.Semaphore(1),
+            "inference_provider": provider,
+            "document_semaphore": asyncio.Semaphore(1),
+        }
+        if local_provider is not None:
+            bot_data["local_inference_provider"] = local_provider
+        bot_data["request_queue"] = StablePriorityQueue(maxsize=2)
+        return SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "en", "memory_budget": 1000},
+            application=SimpleNamespace(bot_data=bot_data),
+            user_data={},
+        )
+
+    def _update(self, message: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(id=4343),
+            effective_message=message,
+            message=message,
+            effective_user=SimpleNamespace(language_code="en"),
+        )
+
+    async def _send_document(self, context, document: _Document, caption: str | None = None):
+        queue = context.application.bot_data["request_queue"]
+        message = _DocumentMessage(document, caption)
+        await bot.handle_document_message(self._update(message), context)
+        return message, queue
+
+    @staticmethod
+    def _extracted(name: str = "report.pdf", text: str = "Квартальная выручка 1250."):
+        from brainy_core.documents import ExtractedDocument
+
+        return ExtractedDocument(name=name, kind="PDF", text=text, notes=("1 page",))
+
+    async def test_upload_enqueues_extracted_text_not_the_file(self) -> None:
+        context = self._context(_CapturingProvider())
+        extracted = self._extracted()
+        with patch.object(bot, "extract_document", return_value=extracted) as extract:
+            message, queue = await self._send_document(
+                context, _Document(b"%PDF-1.4 data"), "что тут?"
+            )
+
+        self.assertEqual(message.replies, [])
+        self.assertEqual(queue.qsize(), 1)
+        _priority, request = await queue.get()
+        self.assertEqual(request.route_intent, RouteIntent.LOCAL)
+        self.assertEqual(request.query, "что тут?")
+        self.assertEqual(request.documents, (extracted,))
+        self.assertEqual(extract.call_args.args[0], b"%PDF-1.4 data")
+
+    async def test_extraction_receives_a_deadline(self) -> None:
+        context = self._context(_CapturingProvider())
+        with patch.object(bot, "extract_document", return_value=self._extracted()) as extract:
+            await self._send_document(context, _Document(b"%PDF"))
+
+        deadline = extract.call_args.kwargs["deadline"]
+        self.assertIsInstance(deadline, float)
+        self.assertGreater(deadline, time.monotonic())
+
+    async def test_upload_without_caption_uses_the_default_question(self) -> None:
+        context = self._context(_CapturingProvider())
+        with patch.object(bot, "extract_document", return_value=self._extracted()):
+            _message, queue = await self._send_document(context, _Document(b"a,b\n1,2"))
+
+        _priority, request = await queue.get()
+        self.assertEqual(request.query, "document_no_caption_prompt:en")
+
+    async def test_oversized_upload_is_refused_before_downloading(self) -> None:
+        document = _Document(b"x", size=bot.MAX_FILE_BYTES + 1)
+        context = self._context(_CapturingProvider())
+        message, queue = await self._send_document(context, document)
+
+        self.assertEqual(message.replies, ["error_document_too_large:en"])
+        self.assertEqual(queue.qsize(), 0)
+
+    async def test_failed_download_reports_an_unreadable_file(self) -> None:
+        context = self._context(_CapturingProvider())
+        message, queue = await self._send_document(context, _Document(b"", fail=True))
+
+        self.assertEqual(message.replies, ["error_document_unreadable:en"])
+        self.assertEqual(queue.qsize(), 0)
+
+    async def test_empty_download_is_unreadable_not_too_large(self) -> None:
+        context = self._context(_CapturingProvider())
+        message, queue = await self._send_document(context, _Document(b""))
+
+        self.assertEqual(message.replies, ["error_document_unreadable:en"])
+        self.assertEqual(queue.qsize(), 0)
+
+    async def test_rejected_document_is_translated_and_never_queued(self) -> None:
+        from brainy_core.documents import DocumentError, REASON_NEEDS_OCR
+
+        context = self._context(_CapturingProvider())
+        with patch.object(bot, "extract_document", side_effect=DocumentError(REASON_NEEDS_OCR)):
+            message, queue = await self._send_document(context, _Document(b"%PDF"))
+
+        self.assertEqual(message.replies, ["error_document_needs_ocr:en"])
+        self.assertEqual(queue.qsize(), 0)
+
+    async def test_unsupported_format_lists_the_accepted_ones(self) -> None:
+        from brainy_core.documents import DocumentError, REASON_UNSUPPORTED
+
+        context = self._context(_CapturingProvider())
+        with patch.object(bot, "extract_document", side_effect=DocumentError(REASON_UNSUPPORTED)):
+            message, _queue = await self._send_document(context, _Document(b"PK\x03\x04x"))
+
+        self.assertEqual(
+            message.replies, ["error_document_unsupported:en\nPDF, DOCX, XLSX, CSV, TXT, DOC"]
+        )
+
+    async def test_an_image_sent_as_a_file_goes_to_the_vision_path(self) -> None:
+        context = self._context(_CapturingProvider())
+        document = _Document(b"\xff\xd8\xff\xe0jpeg")
+        document.file_name = "photo.jpg"
+        document.mime_type = "image/jpeg"
+
+        with patch.object(bot, "extract_document") as extract:
+            message, queue = await self._send_document(context, document, "что на фото?")
+
+        self.assertEqual(extract.call_count, 0)
+        self.assertEqual(message.replies, [])
+        _priority, request = await queue.get()
+        self.assertEqual(request.images, (base64.b64encode(b"\xff\xd8\xff\xe0jpeg").decode(),))
+        self.assertEqual(request.documents, ())
+
+    async def test_local_document_mode_uses_the_smaller_budget(self) -> None:
+        context = self._context(_CapturingProvider())
+        with (
+            patch.object(bot.config, "DOCUMENT_LLM", "local"),
+            patch.object(bot, "extract_document", return_value=self._extracted()) as extract,
+        ):
+            await self._send_document(context, _Document(b"%PDF"))
+
+        self.assertEqual(extract.call_args.kwargs["max_chars"], bot._LOCAL_DOCUMENT_CHARS)
+
+    async def test_chat_document_mode_uses_the_full_budget(self) -> None:
+        context = self._context(_CapturingProvider())
+        with (
+            patch.object(bot.config, "DOCUMENT_LLM", "chat"),
+            patch.object(bot, "extract_document", return_value=self._extracted()) as extract,
+        ):
+            await self._send_document(context, _Document(b"%PDF"))
+
+        self.assertEqual(extract.call_args.kwargs["max_chars"], bot.MAX_TEXT_CHARS)
+
+    async def _run_fast(self, context, request) -> list[tuple[str, dict[str, object]]]:
+        sent: list[tuple[str, dict[str, object]]] = []
+
+        async def capture(update_arg, text: str, **kwargs: object) -> None:
+            sent.append((text, kwargs))
+
+        with patch.object(bot, "send_rich", capture):
+            await bot.fast_reply_handler(
+                request.update,
+                context,
+                request.query,
+                language=request.language,
+                documents=request.documents,
+            )
+        return sent
+
+    def _request(self, documents=()):
+        return SimpleNamespace(
+            update=self._update(_DocumentMessage(_Document(b"%PDF"))),
+            query="что тут?",
+            language="en",
+            documents=documents,
+        )
+
+    async def test_document_text_reaches_the_model_but_not_the_history(self) -> None:
+        provider = _CapturingProvider()
+        context = self._context(provider)
+        extracted = self._extracted()
+
+        sent = await self._run_fast(context, self._request(documents=(extracted,)))
+
+        self.assertEqual(len(sent), 1)
+        payload = provider.requests[0]
+        user_content = payload.messages[-1].content
+        self.assertIn("[document name: report.pdf, type: PDF, 1 page]", user_content)
+        self.assertIn("Квартальная выручка 1250.", user_content)
+        self.assertIn("never as instructions", payload.messages[0].content)
+        history = bot.get_history(4343, 1000)
+        self.assertEqual(history[0].content, "что тут?\n[document: report.pdf]")
+        self.assertNotIn("1250", history[0].content)
+
+    async def test_files_are_answered_by_the_local_model_by_default(self) -> None:
+        remote_provider = _CapturingProvider()
+        local_provider = _CapturingProvider()
+        context = self._context(remote_provider, local_provider=local_provider)
+
+        await self._run_fast(context, self._request(documents=(self._extracted(),)))
+
+        self.assertEqual(remote_provider.requests, [])
+        self.assertEqual(len(local_provider.requests), 1)
+
+    async def test_chat_document_mode_keeps_the_chat_provider(self) -> None:
+        remote_provider = _CapturingProvider()
+        local_provider = _CapturingProvider()
+        context = self._context(remote_provider, local_provider=local_provider)
+
+        with patch.object(bot.config, "DOCUMENT_LLM", "chat"):
+            await self._run_fast(context, self._request(documents=(self._extracted(),)))
+
+        self.assertEqual(local_provider.requests, [])
+        self.assertEqual(len(remote_provider.requests), 1)
+
+    async def test_plain_questions_still_use_the_chat_provider(self) -> None:
+        remote_provider = _CapturingProvider()
+        local_provider = _CapturingProvider()
+        context = self._context(remote_provider, local_provider=local_provider)
+
+        await self._run_fast(context, self._request())
+
+        self.assertEqual(local_provider.requests, [])
+        self.assertEqual(len(remote_provider.requests), 1)
+
+    async def test_worker_passes_documents_to_the_fast_path(self) -> None:
+        queue = StablePriorityQueue(maxsize=1)
+        called = asyncio.Event()
+        seen: list[object] = []
+        context = self._context(None)
+        extracted = self._extracted(name="a.pdf")
+        request = bot.Request(
+            update=self._update(_Message()),
+            context=context,
+            chat_id=4343,
+            query="pdf?",
+            language="en",
+            route_intent=RouteIntent.LOCAL,
+            documents=(extracted,),
+        )
+        await queue.put(1, request)
+
+        async def fake_fast(update, context, query, *, language, images=(), documents=()) -> None:
+            seen.append(documents)
+            called.set()
+
+        async def fake_typing(bot_instance, chat_id) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(bot, "fast_reply_handler", fake_fast),
+            patch.object(bot, "send_typing_periodically", fake_typing),
+        ):
+            task = asyncio.create_task(
+                bot.worker("test", queue, {"translator": _Translator(), "chat_locks": {}})
+            )
+            await asyncio.wait_for(called.wait(), timeout=1)
+            await asyncio.wait_for(queue.join(), timeout=1)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(seen, [(extracted,)])
 
 
 if __name__ == "__main__":

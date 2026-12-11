@@ -6,8 +6,12 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { file = "LICENSE" }
 dependencies = [
+    "charset-normalizer>=3.4,<4",
+    "defusedxml>=0.7,<1",
     "httpx>=0.28,<1",
     "openai-whisper>=20231117",
+    "openpyxl>=3.1,<4",
+    "pypdf>=5.1,<7",
     "python-telegram-bot[job-queue]>=22.8,<23",
     "telegramify-markdown>=1.2,<2",
     "torch>=2.3,<3",

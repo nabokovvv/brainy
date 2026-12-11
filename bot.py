@@ -9,6 +9,7 @@ import random
 import re
 import tempfile
 import time
+import zipfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +69,19 @@ from brainy_core.providers import (
     FallbackInferenceProvider,
     OllamaProvider,
     OpenAICompatibleRemoteProvider,
+)
+from brainy_core.documents import (
+    MAX_FILE_BYTES,
+    MAX_TEXT_CHARS,
+    REASON_NEEDS_OCR,
+    REASON_PASSWORD,
+    REASON_TOO_LARGE,
+    REASON_UNREADABLE,
+    REASON_UNSUPPORTED,
+    DocumentError,
+    ExtractedDocument,
+    extract_document,
+    supported_hint,
 )
 from brainy_core.query_planner import plan_search_queries
 from brainy_core.providers.web_search import RotatingSearchProvider, build_rotating_provider
@@ -136,6 +150,9 @@ class Request:
     language: str
     route_intent: RouteIntent
     images: tuple[str, ...] = ()
+    # Already extracted, so the queue never holds raw file bytes: the text is
+    # bounded by MAX_TEXT_CHARS and the parse itself happens in the handler.
+    documents: tuple[ExtractedDocument, ...] = ()
 
 
 # ---------------------------------------------------------------------------#
@@ -862,6 +879,81 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
         user_job_trackers[chat_id] = new_job
 
 
+# The local model is reached through Ollama's OpenAI-compatible endpoint, which
+# takes no context-window option, so a long document is cut to a size that still
+# leaves room for the prompt and the answer.
+_LOCAL_DOCUMENT_CHARS = 8_000
+_DOCUMENT_EXTRACT_SECONDS = 60
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+_DOCUMENT_ERROR_KEYS = {
+    REASON_TOO_LARGE: "error_document_too_large",
+    REASON_UNSUPPORTED: "error_document_unsupported",
+    REASON_NEEDS_OCR: "error_document_needs_ocr",
+    REASON_PASSWORD: "error_document_password",
+}
+
+
+def _document_char_limit() -> int:
+    """How much document text one turn may carry, by the model that will read it."""
+
+    return _LOCAL_DOCUMENT_CHARS if config.DOCUMENT_LLM == "local" else MAX_TEXT_CHARS
+
+
+async def _read_documents(
+    context: ContextTypes.DEFAULT_TYPE,
+    documents: tuple[tuple[str, bytes], ...],
+) -> tuple[ExtractedDocument, ...]:
+    """Extract every attached document off the event loop, bounded in time.
+
+    The deadline is handed to the parser so it stops at the next page or row
+    instead of leaving an orphaned thread to finish on its own; one document is
+    parsed at a time because the machine also serves the local model.
+    """
+
+    semaphore = context.application.bot_data.get("document_semaphore")
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(1)
+        context.application.bot_data["document_semaphore"] = semaphore
+    max_chars = _document_char_limit()
+
+    async def run() -> tuple[ExtractedDocument, ...]:
+        extracted = []
+        for filename, payload in documents:
+            deadline = time.monotonic() + _DOCUMENT_EXTRACT_SECONDS
+            extracted.append(
+                await asyncio.to_thread(
+                    extract_document,
+                    payload,
+                    filename,
+                    max_chars=max_chars,
+                    deadline=deadline,
+                )
+            )
+        return tuple(extracted)
+
+    async with semaphore:
+        try:
+            return await asyncio.wait_for(run(), timeout=_DOCUMENT_EXTRACT_SECONDS + 5)
+        except TimeoutError:
+            raise DocumentError(REASON_UNREADABLE) from None
+
+
+def _document_error_text(translator, lang: str, reason: str) -> str:
+    text = translator.get_string(
+        _DOCUMENT_ERROR_KEYS.get(reason, "error_document_unreadable"), lang
+    )
+    # The accepted formats are the same in every language, so they are appended
+    # rather than translated.
+    return f"{text}\n{supported_hint()}" if reason == REASON_UNSUPPORTED else text
+
+
+def _history_query(query: str, documents: tuple[ExtractedDocument, ...]) -> str:
+    if not documents:
+        return query
+    names = ", ".join(document.name for document in documents)
+    return f"{query}\n[document: {names}]"
+
+
 async def fast_reply_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -869,11 +961,13 @@ async def fast_reply_handler(
     *,
     language: str | None = None,
     images: tuple[str, ...] = (),
+    documents: tuple[ExtractedDocument, ...] = (),
 ):
     lang = language or context.chat_data.get("language", "en")
     chat_id = update.effective_chat.id
     translator = context.application.bot_data["translator"]
     llm_semaphore = context.application.bot_data["llm_semaphore"]
+    extracted = documents
 
     await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
     draft_id = next(_draft_ids)
@@ -888,6 +982,12 @@ async def fast_reply_handler(
     )
     try:
         provider = context.application.bot_data.get("inference_provider")
+        if extracted and config.DOCUMENT_LLM == "local":
+            # Files are personal content: they are answered by the local model
+            # unless the owner explicitly opts into the chat provider.
+            local_provider = context.application.bot_data.get("local_inference_provider")
+            if local_provider is not None:
+                provider = local_provider
         if provider is None:
             raise RuntimeError("Inference provider is not configured")
         async with llm_semaphore:
@@ -898,6 +998,7 @@ async def fast_reply_handler(
                 persona=_current_persona(context),
                 history=history,
                 images=images,
+                documents=extracted,
             )
             stream_chat = getattr(provider, "stream_chat", None)
             if callable(stream_chat):
@@ -931,9 +1032,11 @@ async def fast_reply_handler(
 
         await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
 
+        # Document text stays out of the in-memory history: it is far larger than
+        # the memory budget and would evict every earlier turn.
         add_turn(
             chat_id,
-            ChatMessage(role="user", content=query),
+            ChatMessage(role="user", content=_history_query(query, extracted)),
             ChatMessage(role="assistant", content=final_answer),
         )
 
@@ -1348,7 +1451,12 @@ async def worker(name: str, queue: StablePriorityQueue, app_data: dict):
                     await agentic_web_reply_handler(update, context, query, language=lang)
                 else:
                     await fast_reply_handler(
-                        update, context, query, language=lang, images=request.images
+                        update,
+                        context,
+                        query,
+                        language=lang,
+                        images=request.images,
+                        documents=request.documents,
                     )
 
         except asyncio.CancelledError:
@@ -1414,9 +1522,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 # Telegram already re-encodes photos as JPEG well under this size; it guards
 # against a doctored client sending an oversized file_size-less payload.
-_MAX_IMAGE_BYTES = 8 * 1024 * 1024
-
-
 async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     await _ensure_settings_loaded(context, chat_id)
@@ -1462,6 +1567,104 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
         images=(image_b64,),
     )
     await request_queue.put(1, request)
+
+
+async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Accept a PDF, DOCX, XLSX, CSV, TXT or DOC upload and answer a question about it."""
+
+    chat_id = update.effective_chat.id
+    await _ensure_settings_loaded(context, chat_id)
+    if "language" not in context.chat_data:
+        await start(update, context)
+        return
+
+    lang = context.chat_data.get("language", "en")
+    translator = context.application.bot_data["translator"]
+    document = update.message.document
+    if document is None:
+        return
+
+    if document.file_size and document.file_size > MAX_FILE_BYTES:
+        await update.message.reply_text(translator.get_string("error_document_too_large", lang))
+        return
+
+    try:
+        telegram_file = await document.get_file()
+        payload = bytes(await telegram_file.download_as_bytearray())
+    except Exception as exc:
+        logger.warning("Document download failed type=%s", type(exc).__name__)
+        await update.message.reply_text(translator.get_string("error_document_unreadable", lang))
+        return
+
+    if not payload:
+        logger.warning("Document download was empty")
+        await update.message.reply_text(translator.get_string("error_document_unreadable", lang))
+        return
+    if len(payload) > MAX_FILE_BYTES:
+        await update.message.reply_text(translator.get_string("error_document_too_large", lang))
+        return
+
+    request_queue = context.application.bot_data["request_queue"]
+    caption = (update.message.caption or "").strip()
+
+    # A picture sent "as a file" is an image for the vision model, not a document:
+    # the same handling as a photo, including the caption prompt.
+    if _is_image_upload(document, payload):
+        if len(payload) > _MAX_IMAGE_BYTES:
+            await update.message.reply_text(translator.get_string("error_generic", lang))
+            return
+        await request_queue.put(
+            1,
+            Request(
+                update=update,
+                context=context,
+                chat_id=chat_id,
+                query=caption or translator.get_string("image_no_caption_prompt", lang),
+                language=lang,
+                route_intent=RouteIntent.LOCAL,
+                images=(base64.b64encode(payload).decode("ascii"),),
+            ),
+        )
+        return
+
+    query_text = caption or translator.get_string("document_no_caption_prompt", lang)
+
+    # Extraction happens here, not in the worker: only the bounded text enters the
+    # queue, so a burst of uploads cannot pin gigabytes of file bytes in memory.
+    await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
+    try:
+        extracted = await _read_documents(context, ((document.file_name or "document", payload),))
+    except DocumentError as exc:
+        logger.info("Document rejected reason=%s", exc.reason)
+        await update.message.reply_text(_document_error_text(translator, lang, exc.reason))
+        return
+    except (MemoryError, RecursionError, zipfile.LargeZipFile) as exc:
+        # A parser that still managed to exhaust a bound must not look like a bug
+        # in the bot: the user gets the same "cannot read" message.
+        logger.warning("Document extraction failed type=%s", type(exc).__name__)
+        await update.message.reply_text(translator.get_string("error_document_unreadable", lang))
+        return
+
+    await request_queue.put(
+        1,
+        Request(
+            update=update,
+            context=context,
+            chat_id=chat_id,
+            query=query_text,
+            language=lang,
+            route_intent=RouteIntent.LOCAL,
+            documents=extracted,
+        ),
+    )
+
+
+def _is_image_upload(document, payload: bytes) -> bool:
+    """A photo sent without compression arrives as a document with an image type."""
+
+    if (document.mime_type or "").lower().startswith("image/"):
+        return True
+    return payload.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF8"))
 
 
 # ---------------------------------------------------------------------------#
@@ -1787,6 +1990,8 @@ async def main_async() -> None:
     application.bot_data["llm_semaphore"] = llm_semaphore
     application.bot_data["whisper_transcriber"] = whisper_transcriber
     application.bot_data["inference_provider"] = inference_provider
+    application.bot_data["local_inference_provider"] = ollama_provider
+    application.bot_data["document_semaphore"] = asyncio.Semaphore(1)
     application.bot_data["search_provider"] = search_provider
     application.bot_data["search_gateway"] = (
         SearchGateway(search_provider, page_loader=page_fetcher.load if page_fetcher else None)
@@ -1826,6 +2031,7 @@ async def main_async() -> None:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
 
     workers = [
         asyncio.create_task(worker(f"Worker-{i + 1}", request_queue, application.bot_data))

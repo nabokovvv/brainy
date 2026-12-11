@@ -20,6 +20,26 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(settings.web_enabled_default)
         self.assertEqual(settings.whisper_backend, "cpp")
 
+    def test_documents_are_read_locally_by_default(self) -> None:
+        settings = Settings.from_env({})
+
+        settings.validate()
+
+        self.assertEqual(settings.document_llm, "local")
+
+    def test_document_llm_accepts_the_chat_provider(self) -> None:
+        settings = Settings.from_env({"DOCUMENT_LLM": " CHAT "})
+
+        settings.validate()
+
+        self.assertEqual(settings.document_llm, "chat")
+
+    def test_unknown_document_llm_is_rejected(self) -> None:
+        settings = Settings.from_env({"DOCUMENT_LLM": "remote-ish"})
+
+        with self.assertRaisesRegex(ConfigurationError, "DOCUMENT_LLM"):
+            settings.validate()
+
     def test_omnirouter_requires_key_when_enabled(self) -> None:
         settings = Settings.from_env({"LLM_CLIENT": "omnirouter"})
 

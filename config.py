@@ -60,6 +60,7 @@ class Settings:
     ollama_model: str
     ollama_timeout_seconds: float
     ollama_context_tokens: int
+    document_llm: str
     whisper_model: str
     whisper_backend: str
     whisper_cpp_executable: str
@@ -117,6 +118,10 @@ class Settings:
                 default=65_536,
                 name="OLLAMA_CONTEXT_TOKENS",
             ),
+            # Files are personal content: by default they are read by the local
+            # model and never reach a remote provider. "chat" sends them through
+            # the same provider as chat messages.
+            document_llm=source.get("DOCUMENT_LLM", "local").strip().lower(),
             whisper_model=source.get("WHISPER_MODEL", "base").strip(),
             # The deployed Mac mini has a locally managed whisper.cpp large-v3 model.
             # Keep the Python implementation as an explicit development override so a
@@ -205,6 +210,8 @@ class Settings:
             errors.append("OLLAMA_TIMEOUT must be between 0 and 120 seconds")
         if not 1 <= self.ollama_context_tokens <= 65536:
             errors.append("OLLAMA_CONTEXT_TOKENS must be between 1 and 65536")
+        if self.document_llm not in {"local", "chat"}:
+            errors.append("DOCUMENT_LLM must be 'local' or 'chat'")
         if not self.whisper_model.strip():
             errors.append("WHISPER_MODEL must be non-empty")
         if not self.user_settings_path.strip():
@@ -258,6 +265,7 @@ OLLAMA_BASE_URL = SETTINGS.ollama_base_url
 OLLAMA_MODEL = SETTINGS.ollama_model
 OLLAMA_TIMEOUT = SETTINGS.ollama_timeout_seconds
 OLLAMA_CONTEXT_TOKENS = SETTINGS.ollama_context_tokens
+DOCUMENT_LLM = SETTINGS.document_llm
 WHISPER_MODEL = SETTINGS.whisper_model
 WHISPER_BACKEND = SETTINGS.whisper_backend
 WHISPER_CPP_EXECUTABLE = SETTINGS.whisper_cpp_executable
