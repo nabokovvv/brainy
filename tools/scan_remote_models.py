@@ -37,7 +37,9 @@ NVIDIA_MULTILINGUAL_CANDIDATES = (
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--provider", action="append", choices=("nvidia", "openrouter"), required=True)
+    parser.add_argument(
+        "--provider", action="append", choices=("nvidia", "openrouter"), required=True
+    )
     parser.add_argument("--canary", action="store_true")
     parser.add_argument("--model", action="append", default=[])
     parser.add_argument("--max-models", type=int, default=3, choices=(1, 2, 3))
