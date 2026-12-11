@@ -1883,6 +1883,21 @@ async def process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------------------#
 
 
+def _register_handlers(application) -> None:
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("settings", settings))
+    application.add_handler(CommandHandler(["new", "reset"], new_chat))
+    application.add_handler(CallbackQueryHandler(button))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
+    # Updates are processed one at a time, and a file takes up to a minute to
+    # download and parse: a blocking handler would hold every other chat.
+    application.add_handler(
+        MessageHandler(filters.Document.ALL, handle_document_message, block=False)
+    )
+
+
 async def _best_effort_cleanup(label: str, operation) -> None:
     try:
         await operation()
@@ -2023,14 +2038,7 @@ async def main_async() -> None:
     application.bot_data["web_agent"] = web_agent
     logger.info("Web agent enabled=%s", web_agent is not None)
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("settings", settings))
-    application.add_handler(CommandHandler(["new", "reset"], new_chat))
-    application.add_handler(CallbackQueryHandler(button))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    application.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
-    application.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
-    application.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
+    _register_handlers(application)
 
     workers = [
         asyncio.create_task(worker(f"Worker-{i + 1}", request_queue, application.bot_data))

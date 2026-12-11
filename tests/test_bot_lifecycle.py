@@ -805,6 +805,38 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [("news?", "ru")])
 
 
+class _RecordedHandler:
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.args = args
+        self.kwargs = kwargs
+
+
+class HandlerRegistrationTests(unittest.TestCase):
+    def test_document_uploads_do_not_block_other_updates(self) -> None:
+        added: list[_RecordedHandler] = []
+        application = SimpleNamespace(add_handler=added.append)
+        any_filter = _DummyFilter()
+        fake_filters = SimpleNamespace(
+            TEXT=any_filter,
+            COMMAND=any_filter,
+            VOICE=any_filter,
+            PHOTO=any_filter,
+            Document=SimpleNamespace(ALL=any_filter),
+        )
+        with (
+            patch.object(bot, "filters", fake_filters),
+            patch.object(bot, "MessageHandler", _RecordedHandler),
+            patch.object(bot, "CommandHandler", _RecordedHandler),
+            patch.object(bot, "CallbackQueryHandler", _RecordedHandler),
+        ):
+            bot._register_handlers(application)
+
+        by_callback = {handler.args[-1]: handler for handler in added}
+        self.assertIs(by_callback[bot.handle_document_message].kwargs.get("block"), False)
+        self.assertNotIn("block", by_callback[bot.handle_message].kwargs)
+        self.assertEqual(len(added), 8)
+
+
 class _DocumentFile:
     def __init__(self, payload: bytes, *, fail: bool = False) -> None:
         self.payload = payload
