@@ -228,11 +228,52 @@ class ImageToolAgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             await ImageToolAgent(_FailingProvider(), _Generator()).run("привет", "ru")
 
-    async def test_a_model_that_only_asks_for_tools_never_answers(self) -> None:
+    async def test_pictures_are_kept_when_the_model_never_writes_a_sentence(self) -> None:
+        # The pictures cost quota; losing them because the model forgot its text
+        # would spend the allowance for nothing.
         provider = _Provider(_result(tool_calls=(_call(),)), _result(tool_calls=(_call(),)))
 
+        reply = await ImageToolAgent(provider, _Generator(), max_steps=2).run("нарисуй", "ru")
+
+        self.assertGreaterEqual(len(reply.images), 1)
+        self.assertEqual(reply.text, "")
+
+    async def test_a_model_that_only_asks_for_an_unknown_tool_never_answers(self) -> None:
+        provider = _Provider(
+            _result(tool_calls=(_call("web_search"),)), _result(tool_calls=(_call("web_search"),))
+        )
+
         with self.assertRaises(ProviderResponseError):
-            await ImageToolAgent(provider, _Generator(), max_steps=2).run("нарисуй", "ru")
+            await ImageToolAgent(provider, _Generator(), max_steps=2).run("найди", "ru")
+
+    async def test_an_answer_cut_off_by_the_token_limit_is_retried_with_room(self) -> None:
+        # A reasoning model can spend the whole budget thinking: finish_reason
+        # 'length' with no text and no tool call. Answering with nothing while
+        # having paid for the call is the worst outcome.
+        provider = _Provider(
+            ChatResult(text="", model=MODEL, latency_ms=10, finish_reason="length"),
+            _result("Держите ответ."),
+        )
+
+        reply = await ImageToolAgent(provider, _Generator()).run("привет", "ru")
+
+        self.assertEqual(reply.text, "Держите ответ.")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertGreater(
+            provider.requests[1].max_output_tokens, provider.requests[0].max_output_tokens
+        )
+
+    async def test_the_document_turn_is_not_replaced_by_the_bare_question(self) -> None:
+        turn = ChatMessage(role="user", content="вопрос\n[document: a.pdf] текст")
+        provider = _Provider(_result("Ок."))
+
+        await ImageToolAgent(provider, _Generator()).run(
+            "вопрос", "ru", user_message=turn, system_suffix="SUFFIX"
+        )
+
+        messages = provider.requests[0].messages
+        self.assertEqual(messages[-1].content, turn.content)
+        self.assertIn("SUFFIX", messages[0].content)
 
     async def test_history_is_passed_through_before_the_new_turn(self) -> None:
         provider = _Provider(_result("Ок."))

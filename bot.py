@@ -42,6 +42,7 @@ from telegram.ext import (
 
 import config
 from brainy_core import (
+    FAST_MAX_OUTPUT_TOKENS,
     GroundedSynthesizer,
     ProviderError,
     RouteIntent,
@@ -50,6 +51,7 @@ from brainy_core import (
     build_fast_chat_request,
 )
 from brainy_core.inference import ChatMessage
+from brainy_core.use_cases import DOCUMENT_NOTE
 from brainy_core.persona import (
     ALL_PERSONAS,
     DEFAULT_PERSONA,
@@ -70,7 +72,7 @@ from brainy_core.providers import (
     OllamaProvider,
     OpenAICompatibleRemoteProvider,
 )
-from brainy_core.image_tool import ImageReply, ImageToolAgent
+from brainy_core.image_tool import IMAGE_TOOL, ImageReply, ImageToolAgent
 from brainy_core.images import (
     REASON_FILTERED as IMAGE_REASON_FILTERED,
     REASON_LIMIT as IMAGE_REASON_LIMIT,
@@ -967,6 +969,79 @@ def _history_query(query: str, documents: tuple[ExtractedDocument, ...]) -> str:
     return f"{query}\n[document: {names}]"
 
 
+def _fast_user_turn(
+    query: str,
+    lang: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    images: tuple[str, ...],
+    documents,
+) -> ChatMessage:
+    """The user turn exactly as the ordinary path builds it: photo and document text included."""
+
+    return build_fast_chat_request(
+        query,
+        lang,
+        persona=_current_persona(context),
+        images=images,
+        documents=documents,
+    ).messages[-1]
+
+
+def _fast_reply_tools(provider, context: ContextTypes.DEFAULT_TYPE, update: Update) -> tuple:
+    """The tool to offer on an ordinary reply: drawing, when it can be used now."""
+
+    budget = context.application.bot_data.get("image_tool_budget")
+    if budget is None or not getattr(provider, "supports_tools", False):
+        return ()
+    if budget.pending >= _IMAGE_MAX_PENDING:
+        return ()
+    if budget.limiter.remaining(_image_limit_key(update)) <= 0:
+        return ()
+    return (IMAGE_TOOL,)
+
+
+async def _stream_fast_reply(
+    provider,
+    query: str,
+    lang: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    history,
+    images: tuple[str, ...],
+    documents,
+    tools: tuple,
+    max_output_tokens: int,
+    draft_updates: asyncio.Queue[str],
+):
+    """One ordinary reply, streamed when the provider can stream it."""
+
+    request = build_fast_chat_request(
+        query,
+        lang,
+        persona=_current_persona(context),
+        history=history,
+        images=images,
+        documents=documents,
+        tools=tools,
+        max_output_tokens=max_output_tokens,
+    )
+    stream_chat = getattr(provider, "stream_chat", None)
+    if not callable(stream_chat):
+        return await provider.chat(request)
+    result = None
+    streamed_text = ""
+    async for event in stream_chat(request):
+        if event.delta:
+            streamed_text += event.delta
+            visible_preview = strip_think(streamed_text)
+            if visible_preview:
+                _queue_latest_draft(draft_updates, visible_preview)
+        elif event.result is not None:
+            result = event.result
+    if result is None:
+        raise RuntimeError("Inference stream ended without a final result")
+    return result
+
+
 async def fast_reply_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1004,51 +1079,70 @@ async def fast_reply_handler(
         if provider is None:
             raise RuntimeError("Inference provider is not configured")
         drawn: tuple[GeneratedImage, ...] = ()
-        async with llm_semaphore:
-            history = get_history(chat_id, _current_memory_budget(context))
-            drawn_reply = await _image_tool_reply(
-                update,
-                context,
-                provider,
-                query,
-                lang,
-                history=history,
-                # An attachment is the subject of the question, and a document
-                # answer needs the document path, so pictures stay out of both.
-                allow_images=not extracted and not images,
-                on_text=lambda text: _queue_latest_draft(draft_updates, strip_think(text) or ""),
-            )
-            if drawn_reply is not None:
-                final_answer = drawn_reply.text
-                drawn = drawn_reply.images
-                model_name = drawn_reply.model_name
-                model_provider = getattr(getattr(provider, "model", None), "provider", "")
-                latency_ms = drawn_reply.latency_ms
-            else:
-                request = build_fast_chat_request(
+        history = get_history(chat_id, _current_memory_budget(context))
+        # Outside the inference gate on purpose: the picture itself takes seconds,
+        # and holding the one slot that every other chat waits for would make one
+        # drawing stall the whole bot. The agent takes the gate around its own
+        # model calls instead.
+        drawn_reply = await _image_tool_reply(
+            update,
+            context,
+            provider,
+            query,
+            lang,
+            history=history,
+            # A photo or a document is the subject of the question, so the
+            # message is answered in one request that carries both the
+            # attachment and the tool - splitting them dropped the file.
+            user_message=_fast_user_turn(query, lang, context, images, extracted),
+            system_suffix=DOCUMENT_NOTE if extracted else "",
+            allow_images=True,
+            llm_gate=llm_semaphore,
+            on_text=lambda text: _queue_latest_draft(draft_updates, strip_think(text) or ""),
+        )
+        if drawn_reply is not None:
+            final_answer = drawn_reply.text
+            drawn = drawn_reply.images
+            model_name = drawn_reply.model_name
+            model_provider = getattr(getattr(provider, "model", None), "provider", "")
+            latency_ms = drawn_reply.latency_ms
+        else:
+            async with llm_semaphore:
+                tools = _fast_reply_tools(provider, context, update)
+                tokens = FAST_MAX_OUTPUT_TOKENS
+                result = await _stream_fast_reply(
+                    provider,
                     query,
                     lang,
-                    persona=_current_persona(context),
-                    history=history,
-                    images=images,
-                    documents=extracted,
+                    context,
+                    history,
+                    images,
+                    extracted,
+                    tools,
+                    tokens,
+                    draft_updates,
                 )
-                stream_chat = getattr(provider, "stream_chat", None)
-                if callable(stream_chat):
-                    result = None
-                    streamed_text = ""
-                    async for event in stream_chat(request):
-                        if event.delta:
-                            streamed_text += event.delta
-                            visible_preview = strip_think(streamed_text)
-                            if visible_preview:
-                                _queue_latest_draft(draft_updates, visible_preview)
-                        elif event.result is not None:
-                            result = event.result
-                    if result is None:
-                        raise RuntimeError("Inference stream ended without a final result")
-                else:
-                    result = await provider.chat(request)
+                if (
+                    result.finish_reason == "length"
+                    and not result.text.strip()
+                    and not result.tool_calls
+                ):
+                    # A reasoning model spent the whole budget thinking and wrote
+                    # nothing. Retrying once with room is cheaper than showing the
+                    # user an empty bubble for a request that was answered.
+                    tokens = min(tokens * 2, 8192)
+                    result = await _stream_fast_reply(
+                        provider,
+                        query,
+                        lang,
+                        context,
+                        history,
+                        images,
+                        extracted,
+                        tools,
+                        tokens,
+                        draft_updates,
+                    )
                 final_answer = result.text
                 model_name = result.model.name
                 model_provider = result.model.provider
@@ -1532,7 +1626,12 @@ async def worker(name: str, queue: StablePriorityQueue, app_data: dict):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     await _ensure_settings_loaded(context, chat_id)
-    message_text = update.message.text
+    # An edit carries edited_message, not message: reading update.message here
+    # crashed the handler and answered the user with a generic error.
+    message = update.edited_message or update.message
+    if update.edited_message is not None or message is None:
+        return
+    message_text = message.text
     if not message_text:
         return
 
@@ -1790,11 +1889,15 @@ async def _send_with_retry(send):
     up. ``send`` is a zero-arg callable returning a fresh coroutine each call.
     """
 
+    # BadRequest subclasses NetworkError in python-telegram-bot, so the content
+    # error has to be recognised first or it is retried as a transport blip and
+    # never reaches the caller's fallback.
+    _content_errors = (BadRequest, getattr(telegram.error, "Forbidden", BadRequest))
     last_exc: Exception | None = None
     for attempt in range(len(_SEND_RETRY_BACKOFF) + 1):
         try:
             return await send()
-        except BadRequest:
+        except _content_errors:
             raise
         except RetryAfter as exc:
             last_exc = exc
@@ -2002,6 +2105,9 @@ async def _image_tool_reply(
     history,
     allow_images: bool,
     on_text,
+    llm_gate=None,
+    user_message: ChatMessage | None = None,
+    system_suffix: str = "",
 ) -> ImageReply | None:
     """Let the model decide whether to draw; ``None`` means answer without it.
 
@@ -2010,9 +2116,14 @@ async def _image_tool_reply(
     """
 
     budget = context.application.bot_data.get("image_tool_budget")
-    if budget is None or not getattr(provider, "supports_tools", False):
+    if budget is None or not getattr(provider, "supports_tools", False) or not allow_images:
         return None
+    # Offering the tool when the allowance or the queue cannot take one more
+    # picture makes a reasoning model spend its whole output budget on a tool
+    # call it will never be allowed to make, and the user gets an empty answer.
     limit_key = _image_limit_key(update)
+    if budget.pending >= _IMAGE_MAX_PENDING or budget.limiter.remaining(limit_key) <= 0:
+        return None
     chat_id = update.effective_chat.id
 
     def show_progress() -> None:
@@ -2020,20 +2131,31 @@ async def _image_tool_reply(
         task = asyncio.create_task(context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO))
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
 
-    agent = ImageToolAgent(provider, lambda prompt: budget.generate(limit_key, prompt))
+    agent = ImageToolAgent(
+        provider, lambda prompt: budget.generate(limit_key, prompt), llm_gate=llm_gate
+    )
     try:
         return await agent.run(
             query,
             lang,
             persona=_current_persona(context),
             history=history,
-            allow_images=allow_images,
+            user_message=user_message,
+            system_suffix=system_suffix,
+            allow_images=True,
             on_progress=show_progress,
             on_text=on_text,
         )
     except ProviderError as exc:
         logger.warning(
             "Image tool reply failed code=%s; answering without the tool", exc.code.value
+        )
+        return None
+    except Exception as exc:
+        # Any other failure (a bug, a cancelled task, a provider that broke its
+        # own contract) must cost the tool, never the whole reply.
+        logger.error(
+            "Image tool reply crashed type=%s; answering without the tool", type(exc).__name__
         )
         return None
 
@@ -2048,10 +2170,19 @@ async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) ->
     picture = InputFile(io.BytesIO(image.data), filename=f"image.{image.extension}")
     try:
         await _send_with_retry(lambda: message.reply_photo(picture, caption=caption))
-    except BadRequest:
+        return
+    except Exception as exc:
+        # BadRequest is the common case (Telegram refuses this file as a photo),
+        # but a Forbidden or a flaky connection can also lose a picture that has
+        # already been paid for.
+        logger.warning("Photo send failed type=%s; sending as a file", type(exc).__name__)
+    try:
         await _send_with_retry(
             lambda: message.reply_document(picture, caption=caption, do_quote=False)
         )
+    except Exception as exc:
+        # The reply itself is still worth sending; only the picture is lost.
+        logger.error("Picture could not be delivered type=%s", type(exc).__name__)
 
 
 async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2098,18 +2229,9 @@ async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         action_task.cancel()
         await asyncio.gather(action_task, return_exceptions=True)
 
-    caption = f"🎨 {image.latency_ms / 1000:.1f}s · {_short_model_name(image.model)}"
-    picture = InputFile(io.BytesIO(image.data), filename=f"image.{image.extension}")
-    try:
-        await _send_with_retry(lambda: message.reply_photo(picture, caption=caption))
-    except BadRequest as exc:
-        # Telegram refuses some valid files as photos (format, dimensions), and in a
-        # group the command may have been deleted meanwhile: send a file that does
-        # not quote it, so a picture that already cost quota is not lost.
-        logger.warning("Photo send failed type=%s; sending as a file", type(exc).__name__)
-        await _send_with_retry(
-            lambda: message.reply_document(picture, caption=caption, do_quote=False)
-        )
+    # One delivery path for both entry points: photo, then a file that does not
+    # quote the command (Telegram may have deleted it) if the photo is refused.
+    await _send_drawn_image(update, image, lang)
     logger.info("Image sent chat=%s latency_ms=%.0f", chat_id, image.latency_ms)
 
 
@@ -2289,6 +2411,8 @@ async def main_async() -> None:
         image_budget = ImageToolBudget(
             image_generator,
             DailyAttemptLimiter(config.SETTINGS.image_user_daily_limit),
+            # The queue in front of the picture service, not in front of answers:
+            # a reply that draws must not hold the one slot other chats wait for.
             asyncio.Semaphore(_IMAGE_CONCURRENCY),
         )
     application.bot_data["image_generator"] = image_generator

@@ -111,6 +111,14 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(seen[0]["size"], "1024x1024")
 
+    async def test_png_with_trailing_zero_padding_is_recognised(self) -> None:
+        # Some encoders pad the file after IEND; the picture is still valid.
+        padded = PNG + b"\x00" * 40
+
+        image = await _generate(_replying(_body(padded)))
+
+        self.assertEqual(image.extension, "png")
+
     async def test_png_and_webp_are_recognised(self) -> None:
         for data, expected in ((PNG, ("image/png", "png")), (WEBP, ("image/webp", "webp"))):
             with self.subTest(extension=expected[1]):
@@ -300,6 +308,25 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
             await self._assert_fails(_replying({}, 502), REASON_UNAVAILABLE, budget=budget)
             await self._assert_fails(_replying(_body()), REASON_LIMIT, budget=budget)
 
+    async def test_a_request_that_never_reached_the_gateway_is_refunded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = DailyRequestBudget(Path(tmp) / "image.json", provider="image", limit=1)
+
+            async def refuses(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError("connection refused", request=request)
+
+            await self._assert_fails(refuses, REASON_UNAVAILABLE, budget=budget)
+            # Nothing was sent upstream, so the unit is back.
+            self.assertEqual(budget.used, 0)
+
+    async def test_an_answer_that_came_back_broken_stays_charged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = DailyRequestBudget(Path(tmp) / "image.json", provider="image", limit=1)
+
+            await self._assert_fails(_replying({}, 502), REASON_UNAVAILABLE, budget=budget)
+
+            self.assertEqual(budget.used, 1)
+
     async def test_empty_description_is_refused_before_any_request(self) -> None:
         calls = 0
 
@@ -395,6 +422,14 @@ class DailyAttemptLimiterTests(unittest.TestCase):
         day[0] = "2026-12-12"
 
         self.assertTrue(limiter.reserve(1))
+
+    def test_remaining_reports_what_is_left_without_spending_it(self) -> None:
+        limiter = DailyAttemptLimiter(2)
+
+        self.assertEqual(limiter.remaining(1), 2)
+        self.assertTrue(limiter.reserve(1))
+        self.assertEqual(limiter.remaining(1), 1)
+        self.assertEqual(limiter.remaining(1), 1)
 
     def test_a_refund_after_midnight_does_not_create_an_extra_hour(self) -> None:
         day = ["2026-12-11"]

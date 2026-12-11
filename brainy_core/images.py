@@ -104,7 +104,7 @@ def _image_type(data: bytes) -> tuple[str, str] | None:
 
     if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
         return "image/jpeg", "jpg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in data[-32:]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in data[-64:].rstrip(b"\x00"):
         return "image/png", "png"
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP" and len(data) >= 1024:
         return "image/webp", "webp"
@@ -148,6 +148,12 @@ class DailyAttemptLimiter:
             self._used[key] = used - 1
         else:
             self._used.pop(key, None)
+
+    def remaining(self, key: int) -> int:
+        """Attempts the key has left today; used to decide whether to offer the tool."""
+
+        self._roll()
+        return max(0, self._limit - self._used.get(key, 0))
 
     def _roll(self) -> None:
         today = self._today()
@@ -242,6 +248,11 @@ class ImageGenerator:
                 # model still gets a chance; the chain is what stops the spending.
                 continue
             return image
+        if last_status is None and self._budget is not None:
+            # No backend ever answered: the gateway was unreachable or timed out,
+            # so the daily unit bought nothing. An answer that came back broken
+            # or refused still spent upstream work and stays charged.
+            self._budget.refund()
         raise ImageError(last_reason, last_status)
 
     async def _attempt(

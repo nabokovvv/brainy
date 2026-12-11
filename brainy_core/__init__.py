@@ -28,7 +28,7 @@ from brainy_core.evidence import (
     GroundedSynthesizer,
     SearchGateway,
 )
-from brainy_core.use_cases import build_fast_chat_request
+from brainy_core.use_cases import FAST_MAX_OUTPUT_TOKENS, build_fast_chat_request
 
 __all__ = [
     "ChatMessage",
@@ -57,5 +57,6 @@ __all__ = [
     "GroundedAnswer",
     "GroundedSynthesizer",
     "SearchGateway",
+    "FAST_MAX_OUTPUT_TOKENS",
     "build_fast_chat_request",
 ]

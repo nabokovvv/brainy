@@ -16,6 +16,7 @@ only that a picture was produced, never what is in it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -75,6 +76,11 @@ _BAD_ARGUMENTS = "error: 'prompt' must be non-empty text."
 MAX_TOOL_STEPS = 2
 MAX_IMAGES_PER_REPLY = 2
 MAX_PROMPT_CHARS = 1000
+# A reasoning model can spend a few hundred tokens thinking before it writes the
+# tool call. With too small a cap the answer arrives empty with finish_reason
+# 'length' and the picture is never drawn; 800 was measured to be too small.
+MAX_OUTPUT_TOKENS = 1400
+MAX_OUTPUT_TOKENS_RETRY = 2600
 
 
 @dataclass(frozen=True)
@@ -96,11 +102,14 @@ class ImageToolAgent:
         *,
         max_steps: int = MAX_TOOL_STEPS,
         tool_timeout_seconds: float = 120.0,
-        max_output_tokens: int = 800,
+        max_output_tokens: int = MAX_OUTPUT_TOKENS,
+        llm_gate: asyncio.Semaphore | None = None,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least one")
         self._provider = provider
+        # Held only while the model is generating, never while a picture is.
+        self._gate = llm_gate
         self._generate = generate
         self._max_steps = max_steps
         self._tool_timeout = tool_timeout_seconds
@@ -113,6 +122,8 @@ class ImageToolAgent:
         *,
         persona: str = DEFAULT_PERSONA,
         history: Sequence[ChatMessage] = (),
+        user_message: ChatMessage | None = None,
+        system_suffix: str = "",
         allow_images: bool = True,
         on_progress: Callable[[], None] | None = None,
         on_text: Callable[[str], None] | None = None,
@@ -124,18 +135,29 @@ class ImageToolAgent:
         """
 
         tools = (IMAGE_TOOL,) if allow_images else ()
+        system_prompt = self._system_prompt(language, persona, allow_images)
+        if system_suffix:
+            system_prompt = f"{system_prompt} {system_suffix}"
         messages: list[ChatMessage] = [
-            ChatMessage(
-                role="system", content=self._system_prompt(language, persona, allow_images)
-            ),
+            ChatMessage(role="system", content=system_prompt),
             *history,
-            ChatMessage(role="user", content=query),
+            # The caller may hand over a turn that already carries a photo or a
+            # document; replacing it with the bare question would drop the file.
+            user_message or ChatMessage(role="user", content=query),
         ]
         images: list[GeneratedImage] = []
         started = time.monotonic()
         calls = 0
         for _ in range(self._max_steps):
-            result = await self._complete(messages, tools, on_text)
+            result = await self._complete(messages, tools, on_text, self._max_output_tokens)
+            if (
+                result.finish_reason == "length"
+                and not result.text.strip()
+                and not result.tool_calls
+            ):
+                # The budget went into thinking. One retry with room beats
+                # answering with nothing on a request the model did handle.
+                result = await self._complete(messages, tools, on_text, MAX_OUTPUT_TOKENS_RETRY)
             if not result.tool_calls:
                 text = result.text.strip()
                 if not text:
@@ -154,6 +176,17 @@ class ImageToolAgent:
                 calls += 1
                 output = await self._run_tool(call, images, allow_images, on_progress)
                 messages.append(ChatMessage(role="tool", content=output, tool_call_id=call.id))
+        if images:
+            # The model kept asking to draw and never wrote a sentence, but the
+            # pictures exist and cost quota: hand them over rather than throw
+            # them away with the missing text.
+            return ImageReply(
+                text="",
+                images=tuple(images),
+                model_name=self._provider.model.name,
+                latency_ms=(time.monotonic() - started) * 1000,
+                tool_calls=calls,
+            )
         # The model asked for a tool on every allowed step and never answered.
         raise ProviderResponseError(self._provider.model.provider)
 
@@ -187,18 +220,23 @@ class ImageToolAgent:
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolSpec],
         on_text: Callable[[str], None] | None,
+        max_output_tokens: int,
     ) -> ChatResult:
-        # Deliberately not streamed: a live probe got 499 client_disconnected for
-        # the streamed form of this exact request while the plain form returned
-        # the tool call. A tool reply is short, so the preview is not worth a
-        # second failure mode.
+        # Deliberately not streamed. Streaming works most of the time (a probe
+        # saw streamed tool calls arrive as fragments), but the free combo also
+        # failed on roughly half of identical requests, in both modes, and a
+        # streamed failure can also arrive as one 499 client_disconnected with
+        # nothing in it. A tool reply is short, so the preview buys little and
+        # every extra failure mode costs the picture.
         request = ChatRequest(
             messages=tuple(messages),
-            max_output_tokens=self._max_output_tokens,
+            max_output_tokens=max_output_tokens,
             temperature=0.3,
             tools=tuple(tools),
         )
-        result = await self._provider.chat(request)
+        gate = self._gate if self._gate is not None else contextlib.nullcontext()
+        async with gate:
+            result = await self._provider.chat(request)
         if on_text is not None and result.text:
             on_text(result.text)
         return result

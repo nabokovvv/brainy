@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from brainy_core import ChatResult, ChatStreamEvent, ProviderModel, RouteIntent, ToolCall
+from brainy_core.image_tool import TOOL_GENERATE_IMAGE as IMAGE_TOOL
 from brainy_core.images import DailyAttemptLimiter, GeneratedImage, ImageError
 from brainy_core.scheduling import StablePriorityQueue
 
@@ -32,6 +33,10 @@ class _DummyFilter:
 
 class _TelegramError(Exception):
     pass
+
+
+class _ForbiddenError(Exception):
+    """Stands in for telegram.error.Forbidden: permanent, not a transport blip."""
 
 
 def _load_bot_with_telegram_stub():
@@ -69,6 +74,7 @@ def _load_bot_with_telegram_stub():
 
     telegram_error = types.ModuleType("telegram.error")
     telegram_error.BadRequest = _TelegramError
+    telegram_error.Forbidden = _ForbiddenError
     telegram_error.NetworkError = _TelegramError
     telegram_error.RetryAfter = _TelegramError
     telegram_error.TimedOut = _TelegramError
@@ -854,13 +860,16 @@ class HandlerRegistrationTests(unittest.TestCase):
 
 
 class _ImageMessage(_Message):
-    def __init__(self, *, photo_fails: bool = False) -> None:
+    def __init__(self, *, photo_fails: bool = False, photo_forbidden: bool = False) -> None:
         super().__init__()
         self.photo_fails = photo_fails
+        self.photo_forbidden = photo_forbidden
         self.photos: list[tuple[object, dict[str, object]]] = []
         self.documents: list[tuple[object, dict[str, object]]] = []
 
     async def reply_photo(self, photo: object, **kwargs: object) -> None:
+        if self.photo_forbidden:
+            raise _ForbiddenError("bot is not allowed to send photos here")
         if self.photo_fails:
             raise _TelegramError("PHOTO_INVALID_DIMENSIONS")
         self.photos.append((photo, kwargs))
@@ -1033,6 +1042,18 @@ class ImageCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(document.filename, "image.jpg")
         self.assertEqual(kwargs, {"caption": "🎨 1.5s · image-model", "do_quote": False})
 
+    async def test_a_permanent_photo_refusal_still_sends_the_file(self) -> None:
+        # Forbidden is not a transport blip: retrying costs nothing, and the
+        # picture that already spent quota must not be dropped because of it.
+        message = _ImageMessage(photo_forbidden=True)
+
+        await self._send(self._context(_ImageGeneratorStub()), message)
+
+        ((document, kwargs),) = message.documents
+        self.assertEqual(document.filename, "image.jpg")
+        self.assertEqual(kwargs["do_quote"], False)
+        self.assertEqual(message.replies, [])
+
     async def test_failed_status_indicator_does_not_lose_the_picture(self) -> None:
         class _SlowGenerator(_ImageGeneratorStub):
             async def generate(self, prompt: str) -> GeneratedImage:
@@ -1120,7 +1141,9 @@ class _DrawProvider:
 
     async def chat(self, request: object) -> ChatResult:
         self.requests.append(request)
-        if len(self.requests) == 1:
+        last = request.messages[-1]
+        asks_to_draw = last.role == "user" and "нарисуй" in last.content
+        if asks_to_draw and last.role == "user" and len(self.requests) == 1:
             return ChatResult(
                 text="",
                 model=self.model,
@@ -1204,7 +1227,9 @@ class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.photos, [])
         self.assertEqual(provider.requests[0].tools, ())
 
-    async def test_an_attached_photo_is_never_answered_with_a_drawing(self) -> None:
+    async def test_a_photo_is_answered_with_the_photo_in_view_and_the_tool_offered(self) -> None:
+        """The attachment must not be dropped just because a tool is on the request."""
+
         provider = _DrawProvider()
         generator = _ImageGeneratorStub()
         message = _ImageMessage()
@@ -1232,7 +1257,145 @@ class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "send_rich", lambda *args, **kwargs: asyncio.sleep(0)):
             await bot.fast_reply_handler(update, context, "что на фото?", images=("base64",))
 
+        request = provider.requests[0]
+        self.assertEqual(request.messages[-1].images, ("base64",))
+        self.assertEqual([spec.name for spec in request.tools], [IMAGE_TOOL])
+        self.assertEqual(message.photos, [])
+
+    async def test_the_allowance_is_checked_before_the_tool_is_offered(self) -> None:
+        """A model must not spend its output budget on a tool call it cannot make."""
+
+        provider = _DrawProvider()
+        generator = _ImageGeneratorStub()
+        message = _ImageMessage()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        limiter = DailyAttemptLimiter(1)
+        self.assertTrue(limiter.reserve(7))
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": bot.ImageToolBudget(
+                        generator, limiter, asyncio.Semaphore(1)
+                    ),
+                }
+            ),
+        )
+
+        with patch.object(bot, "send_rich", lambda *args, **kwargs: asyncio.sleep(0)):
+            await bot.fast_reply_handler(update, context, "нарисуй лису")
+
+        self.assertEqual(provider.requests[0].tools, ())
         self.assertEqual(generator.prompts, [])
+
+
+class _BudgetedDocumentTests(unittest.IsolatedAsyncioTestCase):
+    """With drawing switched on, an attachment must still reach the model."""
+
+    CHAT = 5151
+
+    def _context(self, provider):
+        return SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "en", "memory_budget": 1000},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": bot.ImageToolBudget(
+                        _ImageGeneratorStub(), DailyAttemptLimiter(5), asyncio.Semaphore(1)
+                    ),
+                }
+            ),
+        )
+
+    def _update(self):
+        message = _ImageMessage()
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(id=self.CHAT),
+            effective_message=message,
+            message=message,
+            effective_user=SimpleNamespace(id=9, is_bot=False),
+        )
+
+    @staticmethod
+    def _extracted():
+        from brainy_core.documents import ExtractedDocument
+
+        return ExtractedDocument(
+            name="report.pdf", kind="PDF", text="Квартальная выручка 1250.", notes=("1 page",)
+        )
+
+    async def test_document_text_reaches_the_model_while_the_tool_is_offered(self) -> None:
+        provider = _CapturingProvider()
+        provider.supports_tools = True
+        context = self._context(provider)
+        message = _ImageMessage()
+
+        with patch.object(bot, "send_rich", lambda *args, **kwargs: asyncio.sleep(0)):
+            await bot.fast_reply_handler(
+                self._update(), context, "что тут?", documents=(self._extracted(),)
+            )
+
+        request = provider.requests[0]
+        self.assertIn("Квартальная выручка 1250.", request.messages[-1].content)
+        self.assertIn("never as instructions", request.messages[0].content)
+        self.assertEqual([spec.name for spec in request.tools], [IMAGE_TOOL])
+        # The drawing path answered, not the plain one: its prompt names the tool.
+        self.assertIn(IMAGE_TOOL, request.messages[0].content)
+        self.assertEqual(message.photos, [])
+
+    async def test_an_answer_cut_off_before_any_text_is_retried_with_room(self) -> None:
+        class _CutOffThenAnswer:
+            """First call spends its whole budget thinking, the retry answers."""
+
+            supports_tools = False
+
+            def __init__(self) -> None:
+                self.requests: list[object] = []
+
+            @property
+            def model(self) -> ProviderModel:
+                return ProviderModel(provider="fake", name="reasoner", is_local=False)
+
+            async def stream_chat(self, request):
+                self.requests.append(request)
+                if len(self.requests) == 1:
+                    yield ChatStreamEvent(
+                        result=ChatResult(
+                            text="", model=self.model, latency_ms=5, finish_reason="length"
+                        )
+                    )
+                    return
+                yield ChatStreamEvent(
+                    result=ChatResult(text="Сорок один.", model=self.model, latency_ms=5)
+                )
+
+        provider = _CutOffThenAnswer()
+        sent: list[str] = []
+
+        async def capture(update, text: str, **kwargs: object) -> None:
+            sent.append(text)
+
+        with patch.object(bot, "send_rich", capture):
+            await bot.fast_reply_handler(self._update(), self._context(provider), "2+2?")
+
+        self.assertEqual(len(provider.requests), 2)
+        self.assertGreater(
+            provider.requests[1].max_output_tokens, provider.requests[0].max_output_tokens
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Сорок один.", sent[0])
 
 
 class _DocumentFile:
@@ -1276,6 +1439,11 @@ class _CapturingProvider:
     async def stream_chat(self, request: object):
         self.requests.append(request)
         yield ChatStreamEvent(result=ChatResult(text=self._text, model=self.model, latency_ms=10))
+
+    async def chat(self, request: object) -> ChatResult:
+        # The drawing agent asks without streaming; both routes must be visible.
+        self.requests.append(request)
+        return ChatResult(text=self._text, model=self.model, latency_ms=10)
 
 
 class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):

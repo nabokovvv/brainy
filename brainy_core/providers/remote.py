@@ -63,6 +63,14 @@ class DailyRequestBudget:
             self._write_current(used + 1)
             return True
 
+    def refund(self) -> None:
+        """Give back one unit when the request never reached the upstream."""
+
+        with self._lock:
+            used = self._read_current()
+            if used > 0:
+                self._write_current(used - 1)
+
     def _read_current(self) -> int:
         today = datetime.now(timezone.utc).date().isoformat()
         try:
