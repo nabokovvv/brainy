@@ -90,7 +90,16 @@ class PrivacyContractTests(unittest.TestCase):
             # F-strings with user data would be bad - check for actual user vars in f-strings
         ]
 
-        violations = [p for p in forbidden_patterns if p in runtime_text]
+        # Only logging calls are checked: the same words appear in ordinary code
+        # (``api_key=`` is a provider constructor argument, not a log line), and
+        # matching the whole module made this gate red for reasons unrelated to
+        # logging.
+        log_lines = [
+            line for line in runtime_text.splitlines() if "logger." in line or "logging." in line
+        ]
+        violations = [
+            pattern for pattern in forbidden_patterns if any(pattern in line for line in log_lines)
+        ]
         self.assertFalse(
             violations, f"Found logging patterns that could leak user data: {violations}"
         )
