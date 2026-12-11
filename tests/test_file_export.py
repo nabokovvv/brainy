@@ -342,6 +342,76 @@ class PdfTests(unittest.TestCase):
             render_pdf((), "t")
 
 
+_TYPESET = """# Отчёт
+
+Текст с **жирным**.
+
+| Город | Выручка |
+|---|---:|
+| Москва | 1250000 |
+"""
+
+
+class TypographyTests(unittest.TestCase):
+    """Headers must read as headers, numbers as numbers, in every rich format."""
+
+    def test_pdf_embeds_a_real_bold_face_for_headings(self) -> None:
+        from pypdf import PdfReader
+
+        # No inline bold and no table: only the heading can pull in the bold face.
+        reader = PdfReader(io.BytesIO(export_file("x.pdf", "# Отчёт\n\nпросто текст\n").data))
+        fonts = {
+            str(font.get_object().get("/BaseFont"))
+            for page in reader.pages
+            for font in ((page.get("/Resources") or {}).get("/Font") or {}).values()
+        }
+        self.assertTrue(any("Bold" in name for name in fonts), fonts)
+
+    def test_emoji_do_not_push_the_pdf_onto_a_font_without_cyrillic(self) -> None:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(export_file("x.pdf", "Готово ✅🎨\n").data))
+        self.assertIn("Готово", reader.pages[0].extract_text())
+
+    def test_a_glyph_no_font_has_does_not_cost_the_whole_page(self) -> None:
+        from pypdf import PdfReader
+
+        # U+1D11E (musical G clef) is in no system font here: the page must keep
+        # the best-covering font and lose only that one character.
+        reader = PdfReader(io.BytesIO(export_file("x.pdf", "Готово \U0001d11e конец\n").data))
+        text = reader.pages[0].extract_text()
+        self.assertIn("Готово", text)
+        self.assertIn("конец", text)
+
+    def test_xlsx_header_and_headings_are_bold_and_data_is_not(self) -> None:
+        import openpyxl
+
+        sheet = openpyxl.load_workbook(io.BytesIO(export_file("x.xlsx", _TYPESET).data)).active
+        bold = [row for row in range(1, sheet.max_row + 1) if sheet.cell(row, 1).font.bold]
+        values = [sheet.cell(row, 1).value for row in bold]
+        self.assertIn("Отчёт", values)
+        self.assertIn("Город", values)
+        self.assertNotIn("Москва", values)
+        self.assertNotIn("Текст с жирным.", values)
+
+    def test_xlsx_header_row_stays_text_even_if_it_looks_numeric(self) -> None:
+        import openpyxl
+
+        sheet = openpyxl.load_workbook(
+            io.BytesIO(export_file("x.xlsx", "| 2024 | 2025 |\n|---|---|\n| 1 | 2 |\n").data)
+        ).active
+        self.assertEqual(sheet["A1"].value, "2024")
+        self.assertEqual(sheet["A2"].value, 1)
+
+    def test_docx_numbers_are_right_aligned_and_text_is_not(self) -> None:
+        with zipfile.ZipFile(io.BytesIO(export_file("x.docx", _TYPESET).data)) as archive:
+            document = archive.read("word/document.xml").decode()
+        right = document.split("1250000")[0].rsplit("<w:p>", 1)[-1]
+        left = document.split("Москва")[0].rsplit("<w:p>", 1)[-1]
+        self.assertIn('<w:jc w:val="right"/>', right)
+        self.assertNotIn('<w:jc w:val="right"/>', left)
+
+
 class HelperTests(unittest.TestCase):
     def test_html_and_docx_can_be_rendered_from_blocks_directly(self) -> None:
         blocks = parse_blocks("# T\n\nтекст\n")

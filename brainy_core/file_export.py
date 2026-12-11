@@ -648,10 +648,14 @@ def _docx_run(
     return f"<w:r>{rpr}{''.join(body)}</w:r>"
 
 
-def _docx_paragraph(runs: Sequence[Run], *, style: str = "", indent: int = 0) -> str:
+def _docx_paragraph(
+    runs: Sequence[Run], *, style: str = "", indent: int = 0, align_right: bool = False
+) -> str:
     ppr: list[str] = []
     if style:
         ppr.append(f'<w:pStyle w:val="{style}"/>')
+    if align_right:
+        ppr.append('<w:jc w:val="right"/>')
     if indent:
         ppr.append(f'<w:ind w:left="{indent * 360}"/>')
     properties = f"<w:pPr>{''.join(ppr)}</w:pPr>" if ppr else ""
@@ -739,7 +743,7 @@ def render_docx(blocks: Sequence[Block], title: str) -> bytes:
             f'<w:style w:type="paragraph" w:styleId="Heading{level}"><w:name w:val="heading {level}"/>'
             f'<w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="{360 - level * 90}" w:after="120"/>'
             f'<w:outlineLvl w:val="{level - 1}"/></w:pPr><w:rPr><w:b/>'
-            f'<w:sz w:val="{32 - level * 4}"/></w:rPr></w:style>'
+            f'<w:sz w:val="{38 - level * 4}"/></w:rPr></w:style>'
             for level in (1, 2, 3)
         )
         + '<w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/>'
@@ -783,28 +787,38 @@ def _docx_table(block: Block) -> str:
         for cell in cells[:MAX_TABLE_COLUMNS]:
             shade = '<w:shd w:val="clear" w:fill="F2F2F2"/>' if index == 0 else ""
             rendered.append(
-                f'<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/>{shade}</w:tcPr>'
-                f"{_docx_paragraph((Run(cell, bold=index == 0),))}</w:tc>"
+                f'<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/>{shade}<w:tcMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr>'
+                f"{_docx_paragraph((Run(cell, bold=index == 0),), align_right=_is_number(cell))}"
+                "</w:tc>"
             )
         rows.append("<w:tr>" + "".join(rendered) + "</w:tr>")
     return (
-        '<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>' + border + "</w:tblPr>"
+        '<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>'
+        + border
+        + '<w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>'
+        '<w:bottom w:w="40" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>'
+        "</w:tblPr>"
         f"<w:tblGrid>{grid}</w:tblGrid>{''.join(rows)}</w:tbl>"
     )
 
 
-def _sheet_rows(blocks: Sequence[Block]) -> list[list[str]]:
+def _sheet_rows(blocks: Sequence[Block], bold: set[int] | None = None) -> list[list[str]]:
+    """Lay the blocks out as rows; ``bold`` collects 0-based indexes of header rows."""
+
     rows: list[list[str]] = []
+    marks = bold if bold is not None else set()
     for block in blocks:
         if block.kind == "table":
             width = max([len(block.header), *(len(row) for row in block.rows)] or [1])
             if block.header:
+                marks.add(len(rows))
                 rows.append(list(block.header) + [""] * (width - len(block.header)))
             for row in block.rows:
                 rows.append(list(row) + [""] * (width - len(row)))
         elif block.kind == "heading":
             if rows:
                 rows.append([])
+            marks.add(len(rows))
             rows.append([_plain_runs(block.runs)])
         elif block.kind == "paragraph":
             rows.append([_plain_runs(block.runs)])
@@ -817,6 +831,10 @@ def _sheet_rows(blocks: Sequence[Block]) -> list[list[str]]:
     return [row[:MAX_XLSX_COLUMNS] for row in rows[:MAX_XLSX_ROWS]]
 
 
+def _is_number(value: str) -> bool:
+    return bool(re.fullmatch(r"[-+]?\d{1,15}([.,]\d+)?", value.replace("\u00a0", "").strip()))
+
+
 def _column_name(index: int) -> str:
     name = ""
     index += 1
@@ -827,29 +845,46 @@ def _column_name(index: int) -> str:
 
 
 def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
-    rows = _sheet_rows(blocks)
+    bold_rows: set[int] = set()
+    rows = _sheet_rows(blocks, bold_rows)
     if not rows:
         raise FileFormatError(REASON_EMPTY)
+    if not bold_rows and len(rows) > 1:
+        # A bare CSV-like table without markdown header still reads its first
+        # row as the header.
+        bold_rows.add(0)
     sheet_rows: list[str] = []
+    widths = [0] * (max((len(row) for row in rows), default=0) or 1)
     for number, row in enumerate(rows, start=1):
         cells = []
         for column, value in enumerate(row):
+            if value:
+                widths[column] = max(widths[column], min(len(value), 60))
             if value == "":
                 continue
-            if number > 1 and re.fullmatch(r"-?\d{1,15}([.,]\d+)?", value.replace("\u00a0", "")):
+            # The header row is bold so it reads as a header without a separate
+            # table object: style 1 is the bold cell format from styles.xml.
+            style = ' s="1"' if number - 1 in bold_rows else ""
+            if number - 1 not in bold_rows and _is_number(value):
                 numeric = value.replace(",", ".").replace("\u00a0", "")
-                cells.append(f'<c r="{_column_name(column)}{number}"><v>{numeric}</v></c>')
+                cells.append(f'<c r="{_column_name(column)}{number}"{style}><v>{numeric}</v></c>')
             else:
                 cells.append(
-                    f'<c r="{_column_name(column)}{number}" t="inlineStr">'
+                    f'<c r="{_column_name(column)}{number}"{style} t="inlineStr">'
                     f'<is><t xml:space="preserve">{_xml_text(value)}</t></is></c>'
                 )
         sheet_rows.append(f'<row r="{number}">' + "".join(cells) + "</row>")
+    col_defs = "".join(
+        f'<col min="{index + 1}" max="{index + 1}" width="{max(11, min(round(width * 1.15) + 2, 60))}"'
+        ' customWidth="1"/>'
+        for index, width in enumerate(widths)
+    )
     sheet = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
         '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
         'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+        f"<cols>{col_defs}</cols>"
         "<sheetData>" + "".join(sheet_rows) + "</sheetData></worksheet>"
     )
     workbook = (
@@ -863,6 +898,8 @@ def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
         'relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/styles" Target="styles.xml"/>'
         "</Relationships>"
     )
     content_types = (
@@ -874,6 +911,8 @@ def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
         'officedocument.spreadsheetml.sheet.main+xml"/>'
         '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-'
         'officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-'
+        'officedocument.spreadsheetml.styles+xml"/>'
         '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-'
         'package.core-properties+xml"/>'
         "</Types>"
@@ -886,6 +925,20 @@ def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/'
         'relationships/metadata/core-properties" Target="docProps/core.xml"/>'
         "</Relationships>"
+    )
+    # Two fonts and two cell formats: normal, and bold for the header row.
+    styles = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+        '<borders count="1"><border/></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        "</styleSheet>"
     )
     core = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -900,6 +953,7 @@ def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
         archive.writestr("docProps/core.xml", core)
         archive.writestr("xl/workbook.xml", workbook)
         archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        archive.writestr("xl/styles.xml", styles)
         archive.writestr("xl/worksheets/sheet1.xml", sheet)
     return buffer.getvalue()
 
@@ -908,42 +962,125 @@ def render_xlsx(blocks: Sequence[Block], title: str) -> bytes:
 # PDF
 
 
-_PDF_FONT_CANDIDATES = (
+# A family is (regular, bold, italic, bold-italic, registered name). Bold matters:
+# a report whose title and headings are the same weight as the body text reads as
+# one grey block, and reportlab only emboldens a TrueType font when a real bold
+# face is registered for the family.
+_PDF_FAMILIES = (
+    (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+        "BodyArial",
+    ),
+    (
+        "/System/Library/Fonts/Supplemental/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/DejaVuSans-Oblique.ttf",
+        "/System/Library/Fonts/Supplemental/DejaVuSans-BoldOblique.ttf",
+        "BodyDejaVu",
+    ),
+)
+# Single-face fonts are the fallback for text Arial cannot show (CJK, box drawing
+# beyond the basics). No bold variant exists, so headings only get bigger.
+_PDF_SINGLE_FONTS = (
     ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "BodyUnicode"),
-    ("/System/Library/Fonts/Supplemental/Arial.ttf", "BodyArial"),
-    ("/System/Library/Fonts/Supplemental/DejaVuSans.ttf", "BodyDejaVu"),
-    ("/System/Library/Fonts/Supplemental/Times New Roman.ttf", "BodyTimes"),
     ("/Library/Fonts/Arial Unicode.ttf", "BodyUnicodeLib"),
+    ("/System/Library/Fonts/Supplemental/Times New Roman.ttf", "BodyTimes"),
 )
-_PDF_MONO_CANDIDATES = (
-    ("/System/Library/Fonts/Menlo.ttc", "MonoMenlo"),
-    ("/System/Library/Fonts/Supplemental/Courier New.ttf", "MonoCourier"),
+_PDF_MONO_FAMILIES = (
+    (
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+        "MonoCourier",
+    ),
+    ("/System/Library/Fonts/Menlo.ttc", None, "MonoMenlo"),
 )
 
-_font_cache: dict[str, tuple[str, set[int]]] = {}
+_font_cache: dict[str, Any] = {}
 
 
-def _load_font(family: str) -> tuple[str, set[int]] | None:
-    """Register the first usable candidate once and remember the glyph coverage."""
+def _register_family(
+    regular: str, bold: str | None, italic: str | None, bold_italic: str | None, name: str
+):
+    """Register a face (or a family) and return ``(name, coverage)`` or None."""
 
-    if family in _font_cache:
-        return _font_cache[family]
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
 
-    candidates = _PDF_MONO_CANDIDATES if family == "mono" else _PDF_FONT_CANDIDATES
-    for path, name in candidates:
+    try:
+        pdfmetrics.registerFont(TTFont(name, regular))
+    except Exception:
+        return None
+    coverage = set(pdfmetrics.getFont(name).face.charToGlyph)
+    if bold:
         try:
-            font = TTFont(name, path)
-        except Exception:
-            continue
-        try:
-            pdfmetrics.registerFont(font)
+            pdfmetrics.registerFont(TTFont(f"{name}-Bold", bold))
+            pdfmetrics.registerFontFamily(
+                name,
+                normal=name,
+                bold=f"{name}-Bold",
+                italic=f"{name}-Italic" if italic else name,
+                boldItalic=f"{name}-BoldItalic"
+                if bold_italic
+                else (f"{name}-Bold" if bold else name),
+            )
+            if italic:
+                pdfmetrics.registerFont(TTFont(f"{name}-Italic", italic))
+            if bold_italic:
+                pdfmetrics.registerFont(TTFont(f"{name}-BoldItalic", bold_italic))
         except Exception:
             pass
-        _font_cache[family] = (name, set(font.face.charToGlyph))
-        return _font_cache[family]
-    return None
+    return name, coverage
+
+
+def _load_body_font(text: str) -> tuple[str, set[int], bool]:
+    """Pick the body face: a family with a real bold when it covers the text.
+
+    Emoji are removed before coverage is measured: no system font has them, so
+    counting them would reject every font and drop the page to Helvetica, which
+    has no Cyrillic at all. When nothing covers everything, the face that covers
+    the most wins; the few characters it lacks are dropped by ``_pdf_safe``.
+    """
+
+    needed = {ord(character) for character in _EMOJI.sub("", text) if character.strip()}
+    candidates: list[tuple[str, set[int], bool]] = []
+    for regular, bold, italic, bold_italic, name in _PDF_FAMILIES:
+        registered = _font_cache.get(name) or _register_family(
+            regular, bold, italic, bold_italic, name
+        )
+        if registered is None:
+            continue
+        _font_cache[name] = registered
+        candidates.append((registered[0], registered[1], True))
+    for path, name in _PDF_SINGLE_FONTS:
+        registered = _font_cache.get(name) or _register_family(path, None, None, None, name)
+        if registered is None:
+            continue
+        _font_cache[name] = registered
+        candidates.append((registered[0], registered[1], False))
+    for face, coverage, has_bold in candidates:
+        if needed <= coverage:
+            return face, coverage, has_bold
+    if candidates:
+        return max(candidates, key=lambda candidate: len(needed & candidate[1]))
+    return "Helvetica", set(), False
+
+
+def _load_mono_font() -> tuple[str, bool]:
+    if "mono" in _font_cache:
+        cached = _font_cache["mono"]
+        return str(cached["name"]), bool(cached["bold"])
+    for regular, bold, name in _PDF_MONO_FAMILIES:
+        registered = _register_family(regular, bold, None, None, name)
+        if registered is None:
+            continue
+        face, _coverage = registered
+        _font_cache["mono"] = {"name": face, "coverage": set(), "bold": bool(bold)}
+        return face, bool(bold)
+    _font_cache["mono"] = {"name": "Courier", "coverage": set(), "bold": False}
+    return "Courier", False
 
 
 def _pdf_safe(text: str, coverage: set[int]) -> str:
@@ -960,7 +1097,7 @@ def _pdf_safe(text: str, coverage: set[int]) -> str:
 def render_pdf(blocks: Sequence[Block], title: str) -> bytes:
     try:
         from reportlab.lib import colors
-        from reportlab.lib.enums import TA_LEFT
+        from reportlab.lib.enums import TA_LEFT, TA_RIGHT
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import ParagraphStyle
         from reportlab.lib.units import mm
@@ -979,11 +1116,15 @@ def render_pdf(blocks: Sequence[Block], title: str) -> bytes:
         raise FileFormatError(REASON_UNSUPPORTED) from None
     import html as html_module
 
-    body_font = _load_font("body")
-    mono_font = _load_font("mono")
-    body_name = body_font[0] if body_font else "Helvetica"
-    mono_name = mono_font[0] if mono_font else "Courier"
-    coverage = body_font[1] if body_font else set()
+    plain_text = " ".join(
+        _plain_runs(block.runs)
+        + block.code
+        + " ".join(block.header)
+        + " ".join(cell for row in block.rows for cell in row)
+        for block in blocks
+    )
+    body_name, coverage, has_bold = _load_body_font(plain_text)
+    mono_name, mono_bold = _load_mono_font()
 
     base = ParagraphStyle(
         "Body",
@@ -993,14 +1134,16 @@ def render_pdf(blocks: Sequence[Block], title: str) -> bytes:
         spaceAfter=6,
         alignment=TA_LEFT,
     )
+    bold_name = f"{body_name}-Bold" if has_bold else body_name
     styles = {
         "heading": {
             level: ParagraphStyle(
                 f"H{level}",
                 parent=base,
-                fontSize=17 - level * 2,
-                leading=(20 - level * 2),
-                spaceBefore=12 if level > 1 else 4,
+                fontName=bold_name,
+                fontSize=18 - level * 2,
+                leading=(22 - level * 2),
+                spaceBefore=14 if level > 1 else 4,
                 spaceAfter=6,
             )
             for level in (1, 2, 3, 4, 5, 6)
@@ -1019,7 +1162,7 @@ def render_pdf(blocks: Sequence[Block], title: str) -> bytes:
         "quote": ParagraphStyle(
             "Quote", parent=base, leftIndent=12, textColor=colors.HexColor("#555555")
         ),
-        "cell": ParagraphStyle("Cell", parent=base, fontSize=8.5, leading=11, spaceAfter=0),
+        "cell": ParagraphStyle("Cell", parent=base, fontSize=9.5, leading=12.5, spaceAfter=0),
     }
 
     def inline(runs: Sequence[Run]) -> str:
@@ -1045,7 +1188,13 @@ def render_pdf(blocks: Sequence[Block], title: str) -> bytes:
         nonlocal pending_items
         if pending_items:
             story.append(
-                ListFlowable(pending_items, bulletType="bullet", leftIndent=14, bulletFontSize=8)
+                ListFlowable(
+                    pending_items,
+                    bulletType="bullet",
+                    leftIndent=14,
+                    bulletFontSize=10.5,
+                    bulletOffsetY=-1,
+                )
             )
             pending_items = []
 
@@ -1089,13 +1238,18 @@ def render_pdf(blocks: Sequence[Block], title: str) -> bytes:
         elif block.kind == "table":
             width = max([len(block.header), *(len(row) for row in block.rows)] or [1])
             data = []
-            for row in (block.header, *block.rows):
+            cell_style = styles["cell"]
+            head_style = ParagraphStyle("CellHead", parent=cell_style, fontName=bold_name)
+            for row_index, row in enumerate((block.header, *block.rows)):
                 cells = list(row) + [""] * (width - len(row))
+                row_style = head_style if row_index == 0 and block.header else cell_style
                 data.append(
                     [
                         Paragraph(
                             html_module.escape(_pdf_safe(cell, coverage)) or "&nbsp;",
-                            styles["cell"],
+                            ParagraphStyle("CellNum", parent=row_style, alignment=TA_RIGHT)
+                            if _is_number(cell)
+                            else row_style,
                         )
                         for cell in cells
                     ]
