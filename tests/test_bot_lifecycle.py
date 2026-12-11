@@ -28,6 +28,7 @@ from brainy_core.scheduling import StablePriorityQueue
 
 class _DummyTelegramObject:
     def __init__(self, *args: object, **kwargs: object) -> None:
+        self.args = args
         for key, value in kwargs.items():
             setattr(self, key, value)
 
@@ -888,6 +889,13 @@ class HandlerRegistrationTests(unittest.TestCase):
         self.assertEqual(by_callback[bot.image_command].args[0], "image")
         self.assertIs(by_callback[bot.image_command].kwargs.get("block"), False)
         self.assertEqual(len(added), 9)
+
+    def test_feedback_command_exists_only_when_owner_chats_are_set(self) -> None:
+        without = {handler.args[-1] for handler in self._registered(feedback_chat_ids=())}
+        added = {handler.args[-1]: handler for handler in self._registered(feedback_chat_ids=(1,))}
+
+        self.assertNotIn(bot.feedback_command, without)
+        self.assertEqual(added[bot.feedback_command].args[0], "feedback")
 
 
 class _ImageMessage(_Message):
@@ -2511,3 +2519,159 @@ class MemoryChoiceWithRealStringsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(context.chat_data["memory_budget"], budget)
                     self.assertNotIn("{", answers[-1]["text"])
                     self.assertTrue(edits, "the settings hub was not redrawn")
+
+
+def _callback_data(keyboard) -> list[object]:
+    """Callback data of every button, with real or stubbed telegram classes."""
+
+    rows = getattr(keyboard, "inline_keyboard", None)
+    if rows is None:  # the stub: InlineKeyboardMarkup(rows)
+        rows = keyboard.args[0]
+    return [
+        getattr(button, "callback_data", None) or button.__dict__.get("callback_data")
+        for row in rows
+        for button in row
+    ]
+
+
+class FeedbackForwardingTests(unittest.IsolatedAsyncioTestCase):
+    """/feedback: the user's words reach the owner's chats, and nowhere else."""
+
+    CHAT_ID = 5151
+    OWNER = 215324216
+    CHANNEL = -1002402157873
+
+    def setUp(self) -> None:
+        for registry in (bot.user_message_buffers, bot.user_last_update, bot.user_job_trackers):
+            registry.pop(self.CHAT_ID, None)
+
+    tearDown = setUp
+
+    def _context(self, *, targets=(OWNER, CHANNEL), chat_data=None, fail_to=()):
+        telegram_bot = _Bot()
+        original = telegram_bot.send_message
+
+        async def send_message(*args, **kwargs):
+            if kwargs.get("chat_id") in fail_to:
+                raise RuntimeError("chat not found")
+            return await original(*args, **kwargs)
+
+        telegram_bot.send_message = send_message
+        return SimpleNamespace(
+            bot=telegram_bot,
+            chat_data={"language": "ru"} if chat_data is None else chat_data,
+            job_queue=_JobQueue(),
+            args=[],
+            application=SimpleNamespace(
+                bot_data={"translator": _Translator(), "feedback_chat_ids": tuple(targets)}
+            ),
+        )
+
+    def _update(self, text: str):
+        message = _TextMessage(text)
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(id=self.CHAT_ID),
+            effective_user=SimpleNamespace(
+                id=self.CHAT_ID, first_name="Анна", last_name=None, username="anna", is_bot=False
+            ),
+            message=message,
+            edited_message=None,
+            effective_message=message,
+        )
+
+    def _sent_to(self, context, chat_id):
+        return [kw["text"] for _, kw in context.bot.sent if kw.get("chat_id") == chat_id]
+
+    async def test_feedback_after_the_command_goes_to_every_owner_chat_verbatim(self) -> None:
+        context = self._context()
+        await bot.feedback_command(self._update("/feedback бот\nне понял <b>вопрос</b>"), context)
+
+        for target in (self.OWNER, self.CHANNEL):
+            (text,) = self._sent_to(context, target)
+            self.assertIn("бот\nне понял <b>вопрос</b>", text)
+            self.assertIn("@anna", text)
+            self.assertIn(f"id {self.CHAT_ID}", text)
+        self.assertEqual(self._sent_to(context, self.CHAT_ID), ["feedback_sent:ru"])
+        # Plain text: the user's markup is never interpreted.
+        self.assertTrue(all("parse_mode" not in kw for _, kw in context.bot.sent))
+
+    async def test_a_bare_command_asks_and_the_reply_is_forwarded_not_answered(self) -> None:
+        context = self._context()
+        await bot.feedback_command(self._update("/feedback"), context)
+        self.assertEqual(self._sent_to(context, self.CHAT_ID), ["feedback_prompt:ru"])
+
+        await bot.handle_message(self._update("картинки рисует медленно"), context)
+
+        self.assertIn("картинки рисует медленно", self._sent_to(context, self.OWNER)[0])
+        self.assertNotIn(self.CHAT_ID, bot.user_message_buffers)
+        self.assertEqual(context.job_queue.calls, [])
+        # The prompt is spent: the next message is an ordinary question again.
+        await bot.handle_message(self._update("а сколько будет 2+2?"), context)
+        self.assertEqual(bot.user_message_buffers[self.CHAT_ID], ["а сколько будет 2+2?"])
+        self.assertEqual(len(self._sent_to(context, self.OWNER)), 1)
+
+    async def test_the_settings_button_asks_for_feedback(self) -> None:
+        context = self._context()
+        query = _CallbackQuery(bot.ACTION_WRITE_FEEDBACK)
+        update = SimpleNamespace(
+            callback_query=query, effective_chat=SimpleNamespace(id=self.CHAT_ID)
+        )
+        await bot.button(update, context)
+
+        self.assertEqual(self._sent_to(context, self.CHAT_ID), ["feedback_prompt:ru"])
+        self.assertTrue(bot._awaiting_feedback(context))
+
+    async def test_an_old_prompt_does_not_swallow_a_question(self) -> None:
+        context = self._context(chat_data={"language": "ru", "awaiting_feedback": 1.0})
+        await bot.handle_message(self._update("что такое фотосинтез?"), context)
+
+        self.assertEqual(self._sent_to(context, self.OWNER), [])
+        self.assertEqual(bot.user_message_buffers[self.CHAT_ID], ["что такое фотосинтез?"])
+
+    async def test_one_unreachable_owner_chat_does_not_lose_the_feedback(self) -> None:
+        # The first owner chat fails: the second one must still get it.
+        context = self._context(targets=(self.CHANNEL, self.OWNER), fail_to=(self.CHANNEL,))
+        await bot.feedback_command(self._update("/feedback всё ок"), context)
+
+        self.assertEqual(len(self._sent_to(context, self.OWNER)), 1)
+        self.assertEqual(self._sent_to(context, self.CHAT_ID), ["feedback_sent:ru"])
+
+    async def test_the_user_is_told_when_nothing_was_delivered(self) -> None:
+        context = self._context(fail_to=(self.OWNER, self.CHANNEL))
+        await bot.feedback_command(self._update("/feedback всё ок"), context)
+
+        self.assertEqual(self._sent_to(context, self.CHAT_ID), ["feedback_failed:ru"])
+
+    async def test_a_chat_cannot_flood_the_owner(self) -> None:
+        context = self._context(targets=(self.OWNER,))
+        for index in range(bot._FEEDBACK_PER_HOUR + 3):
+            await bot.feedback_command(self._update(f"/feedback отзыв {index}"), context)
+
+        self.assertEqual(len(self._sent_to(context, self.OWNER)), bot._FEEDBACK_PER_HOUR)
+        self.assertEqual(self._sent_to(context, self.CHAT_ID)[-1], "feedback_too_many:ru")
+
+    async def test_a_long_text_is_cut_not_dropped(self) -> None:
+        context = self._context(targets=(self.OWNER,))
+        await bot.feedback_command(self._update("/feedback " + "я" * 10_000), context)
+
+        (text,) = self._sent_to(context, self.OWNER)
+        self.assertLess(len(text), 4096)  # Telegram's message limit
+        self.assertTrue(text.endswith("…"))
+
+    async def test_without_owner_chats_there_is_no_feedback_at_all(self) -> None:
+        context = self._context(targets=())
+        context.chat_data["awaiting_feedback"] = 9e18
+        self.assertFalse(bot._awaiting_feedback(context))
+        keyboard = bot.get_settings_keyboard(context, "ru")
+        self.assertNotIn(
+            bot.ACTION_WRITE_FEEDBACK,
+            _callback_data(keyboard),
+        )
+
+    async def test_the_settings_hub_offers_feedback_when_it_is_on(self) -> None:
+        context = self._context()
+        keyboard = bot.get_settings_keyboard(context, "ru")
+        self.assertIn(
+            bot.ACTION_WRITE_FEEDBACK,
+            _callback_data(keyboard),
+        )

@@ -50,6 +50,18 @@ def _env_int(value: str | None, *, default: int, name: str) -> int:
         raise ConfigurationError(f"{name} must be an integer") from exc
 
 
+def _env_chat_ids(value: str | None, *, name: str) -> tuple[int, ...]:
+    """Telegram chat ids, comma-separated: a user id for a DM, -100... for a channel."""
+
+    ids: list[int] = []
+    for item in _env_list(value):
+        try:
+            ids.append(int(item))
+        except ValueError as exc:
+            raise ConfigurationError(f"{name} must be Telegram chat ids") from exc
+    return tuple(ids)
+
+
 def _optional_env(value: str | None) -> str | None:
     if value is None:
         return None
@@ -103,6 +115,9 @@ class Settings:
     # behaviour). On: a chat without a live code gets the free mode.
     access_codes_enabled: bool
     access_db_path: str
+    # Where /feedback lands: the owner's DM and/or a channel the bot can post in.
+    # Empty: no /feedback command at all.
+    feedback_chat_ids: tuple[int, ...]
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -218,6 +233,9 @@ class Settings:
             access_db_path=source.get(
                 "ACCESS_DB_PATH", "~/.local/state/brainy/access.sqlite3"
             ).strip(),
+            feedback_chat_ids=_env_chat_ids(
+                source.get("FEEDBACK_CHAT_ID"), name="FEEDBACK_CHAT_ID"
+            ),
         )
 
     def validate(self, *, require_telegram: bool = False, require_web: bool | None = None) -> None:

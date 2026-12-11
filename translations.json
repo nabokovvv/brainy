@@ -88,7 +88,12 @@
     "access_free_started": "🆓 Free mode: a plain chat without web, pictures or files, with short memory. Enter a code any time with /code.",
     "access_locked": "🔒 Available with an access code. Enter it with /code.",
     "access_status_free": "🆓 Free mode · enter code",
-    "access_status_paid": "✅ Full access until {date}"
+    "access_status_paid": "✅ Full access until {date}",
+    "settings_feedback_button": "✉️ Send feedback",
+    "feedback_prompt": "Write your feedback as a reply to this message — the developer will read it.",
+    "feedback_sent": "Thanks! Your feedback has been sent to the developer. ✉️",
+    "feedback_failed": "Couldn't send your feedback. Please try again later.",
+    "feedback_too_many": "Too many feedback messages in a row. Please try again in an hour."
   },
   "es": {
     "welcome_new_user": "👋 ¡Hola! Soy Brainy — un asistente de IA gratuito con búsqueda web.\n\nEnvíame un mensaje — los mensajes de voz también funcionan. Tu configuración está abajo; toca para cambiarla.\n\n/new — empezar un chat nuevo\n/settings — abrir ajustes",
@@ -179,7 +184,12 @@
     "access_free_started": "🆓 Modo gratis: chat sencillo sin web, imágenes ni archivos, con memoria corta. Introduce un código cuando quieras con /code.",
     "access_locked": "🔒 Disponible con un código de acceso. Introdúcelo con /code.",
     "access_status_free": "🆓 Gratis · introducir código",
-    "access_status_paid": "✅ Acceso hasta el {date}"
+    "access_status_paid": "✅ Acceso hasta el {date}",
+    "settings_feedback_button": "✉️ Enviar opinión",
+    "feedback_prompt": "Escribe tu opinión respondiendo a este mensaje: la leerá el desarrollador.",
+    "feedback_sent": "¡Gracias! Tu opinión se ha enviado al desarrollador. ✉️",
+    "feedback_failed": "No se pudo enviar tu opinión. Inténtalo más tarde.",
+    "feedback_too_many": "Demasiados mensajes seguidos. Inténtalo de nuevo en una hora."
   },
   "ru": {
     "welcome_new_user": "👋 Привет! Я Brainy — бесплатный ИИ-ассистент с веб-поиском.\n\nПросто напишите сообщение — голосовые тоже работают. Ваши настройки ниже, нажмите, чтобы изменить.\n\n/new — начать новый чат\n/settings — настройки",
@@ -270,7 +280,12 @@
     "access_free_started": "🆓 Бесплатный режим: обычный чат без интернета, картинок и файлов, с короткой памятью. Код можно ввести в любой момент: /code.",
     "access_locked": "🔒 Доступно с кодом доступа. Ввести код: /code.",
     "access_status_free": "🆓 Бесплатно · ввести код",
-    "access_status_paid": "✅ Доступ до {date}"
+    "access_status_paid": "✅ Доступ до {date}",
+    "settings_feedback_button": "✉️ Написать отзыв",
+    "feedback_prompt": "Напишите отзыв ответом на это сообщение — его прочитает разработчик.",
+    "feedback_sent": "Спасибо! Отзыв отправлен разработчику. ✉️",
+    "feedback_failed": "Не удалось отправить отзыв. Попробуйте позже.",
+    "feedback_too_many": "Слишком много отзывов подряд. Попробуйте через час."
   },
   "pt": {
     "welcome_new_user": "👋 Olá! Sou o Brainy — um assistente de IA gratuito com pesquisa na web.\n\nÉ só me enviar uma mensagem — voz também funciona. Suas configurações estão abaixo; toque para alterar.\n\n/new — começar um chat novo\n/settings — abrir configurações",
@@ -361,7 +376,12 @@
     "access_free_started": "🆓 Modo grátis: chat simples sem web, imagens ou arquivos, com memória curta. Digite um código quando quiser com /code.",
     "access_locked": "🔒 Disponível com um código de acesso. Digite-o com /code.",
     "access_status_free": "🆓 Grátis · inserir código",
-    "access_status_paid": "✅ Acesso até {date}"
+    "access_status_paid": "✅ Acesso até {date}",
+    "settings_feedback_button": "✉️ Enviar feedback",
+    "feedback_prompt": "Escreva seu feedback em resposta a esta mensagem — o desenvolvedor vai ler.",
+    "feedback_sent": "Obrigado! Seu feedback foi enviado ao desenvolvedor. ✉️",
+    "feedback_failed": "Não foi possível enviar seu feedback. Tente novamente mais tarde.",
+    "feedback_too_many": "Muitas mensagens seguidas. Tente novamente em uma hora."
   },
   "fr": {
     "welcome_new_user": "👋 Salut ! Je suis Brainy — un assistant IA gratuit avec recherche web.\n\nEnvoyez-moi simplement un message — les messages vocaux fonctionnent aussi. Vos réglages sont ci-dessous, touchez pour modifier.\n\n/new — nouveau chat\n/settings — réglages",
@@ -452,7 +472,12 @@
     "access_free_started": "🆓 Mode gratuit : chat simple sans web, images ni fichiers, avec une mémoire courte. Saisissez un code à tout moment avec /code.",
     "access_locked": "🔒 Disponible avec un code d’accès. Saisissez-le avec /code.",
     "access_status_free": "🆓 Gratuit · saisir un code",
-    "access_status_paid": "✅ Accès jusqu’au {date}"
+    "access_status_paid": "✅ Accès jusqu’au {date}",
+    "settings_feedback_button": "✉️ Donner un avis",
+    "feedback_prompt": "Écrivez votre avis en réponse à ce message : le développeur le lira.",
+    "feedback_sent": "Merci ! Votre avis a été envoyé au développeur. ✉️",
+    "feedback_failed": "Impossible d'envoyer votre avis. Réessayez plus tard.",
+    "feedback_too_many": "Trop de messages d'affilée. Réessayez dans une heure."
   },
   "de": {
     "welcome_new_user": "👋 Hallo! Ich bin Brainy — ein kostenloser KI-Assistent mit Websuche.\n\nSchick mir einfach eine Nachricht — Sprachnachrichten funktionieren auch. Deine Einstellungen sind unten; tippe zum Ändern.\n\n/new — neuen Chat starten\n/settings — Einstellungen",
@@ -543,7 +568,12 @@
     "access_free_started": "🆓 Kostenloser Modus: einfacher Chat ohne Web, Bilder und Dateien, mit kurzem Gedächtnis. Einen Code jederzeit mit /code eingeben.",
     "access_locked": "🔒 Mit einem Zugangscode verfügbar. Eingabe mit /code.",
     "access_status_free": "🆓 Kostenlos · Code eingeben",
-    "access_status_paid": "✅ Zugang bis {date}"
+    "access_status_paid": "✅ Zugang bis {date}",
+    "settings_feedback_button": "✉️ Feedback senden",
+    "feedback_prompt": "Schreiben Sie Ihr Feedback als Antwort auf diese Nachricht – der Entwickler liest es.",
+    "feedback_sent": "Danke! Ihr Feedback wurde an den Entwickler gesendet. ✉️",
+    "feedback_failed": "Feedback konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
+    "feedback_too_many": "Zu viele Nachrichten hintereinander. Bitte versuchen Sie es in einer Stunde erneut."
   },
   "tr": {
     "welcome_new_user": "👋 Merhaba! Ben Brainy — web aramalı ücretsiz bir yapay zekâ asistanı.\n\nBana bir mesaj gönder — sesli mesajlar da çalışır. Ayarların aşağıda; değiştirmek için dokun.\n\n/new — yeni sohbet başlat\n/settings — ayarlar",
@@ -634,7 +664,12 @@
     "access_free_started": "🆓 Ücretsiz mod: web, resim ve dosya olmadan, kısa hafızalı basit sohbet. Kodu istediğiniz zaman /code ile girin.",
     "access_locked": "🔒 Erişim koduyla kullanılabilir. Girmek için: /code.",
     "access_status_free": "🆓 Ücretsiz · kod gir",
-    "access_status_paid": "✅ {date} tarihine kadar erişim"
+    "access_status_paid": "✅ {date} tarihine kadar erişim",
+    "settings_feedback_button": "✉️ Geri bildirim gönder",
+    "feedback_prompt": "Geri bildiriminizi bu mesaja yanıt olarak yazın — geliştirici okuyacak.",
+    "feedback_sent": "Teşekkürler! Geri bildiriminiz geliştiriciye gönderildi. ✉️",
+    "feedback_failed": "Geri bildirim gönderilemedi. Lütfen daha sonra tekrar deneyin.",
+    "feedback_too_many": "Arka arkaya çok fazla mesaj. Lütfen bir saat sonra tekrar deneyin."
   },
   "id": {
     "welcome_new_user": "👋 Halo! Saya Brainy — asisten AI gratis dengan pencarian web.\n\nCukup kirim pesan — pesan suara juga bisa. Pengaturan Anda ada di bawah; ketuk untuk mengubah.\n\n/new — mulai chat baru\n/settings — pengaturan",
@@ -725,6 +760,11 @@
     "access_free_started": "🆓 Mode gratis: chat biasa tanpa web, gambar, atau file, dengan memori pendek. Masukkan kode kapan saja dengan /code.",
     "access_locked": "🔒 Tersedia dengan kode akses. Masukkan dengan /code.",
     "access_status_free": "🆓 Gratis · masukkan kode",
-    "access_status_paid": "✅ Akses hingga {date}"
+    "access_status_paid": "✅ Akses hingga {date}",
+    "settings_feedback_button": "✉️ Kirim masukan",
+    "feedback_prompt": "Tulis masukan Anda sebagai balasan pesan ini — pengembang akan membacanya.",
+    "feedback_sent": "Terima kasih! Masukan Anda sudah dikirim ke pengembang. ✉️",
+    "feedback_failed": "Masukan gagal dikirim. Coba lagi nanti.",
+    "feedback_too_many": "Terlalu banyak pesan berturut-turut. Coba lagi dalam satu jam."
   }
 }

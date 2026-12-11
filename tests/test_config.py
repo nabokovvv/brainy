@@ -210,6 +210,15 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
             Settings.from_env({"FILE_OUTPUT_ENABLED": "later"})
 
+    def test_feedback_chats_are_parsed_and_checked(self) -> None:
+        self.assertEqual(Settings.from_env({}).feedback_chat_ids, ())
+        self.assertEqual(
+            Settings.from_env({"FEEDBACK_CHAT_ID": "215324216, -1002402157873"}).feedback_chat_ids,
+            (215324216, -1002402157873),
+        )
+        with self.assertRaisesRegex(ConfigurationError, "FEEDBACK_CHAT_ID"):
+            Settings.from_env({"FEEDBACK_CHAT_ID": "@mychannel"})
+
     def test_access_codes_are_off_by_default(self) -> None:
         settings = Settings.from_env({})
         self.assertFalse(settings.access_codes_enabled)

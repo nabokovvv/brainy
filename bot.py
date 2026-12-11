@@ -158,6 +158,12 @@ ACTION_SHOW_MEMORY = "ACTION_SHOW_MEMORY"
 ACTION_SET_MEMORY = "ACTION_SET_MEMORY"
 ACTION_ACCESS_ENTER = "ACTION_ACCESS_ENTER"
 ACTION_ACCESS_FREE = "ACTION_ACCESS_FREE"
+# Not "ACTION_FEEDBACK_...": that prefix is the 👍/👎 vote and would be parsed as one.
+ACTION_WRITE_FEEDBACK = "ACTION_WRITE_FEEDBACK"
+_FEEDBACK_MAX_CHARS = 3_000
+_FEEDBACK_PROMPT_SECONDS = 15 * 60
+# Per chat: enough for a real conversation with the developer, not a flood of DMs.
+_FEEDBACK_PER_HOUR = 5
 # How often a chat re-reads its grant: the owner's CLI can grant or revoke while
 # the bot runs, and a minute of delay is fine for either.
 _ACCESS_RECHECK_SECONDS = 60.0
@@ -488,38 +494,46 @@ def get_settings_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inli
         else:
             access_label = translator.get_string("access_status_free", lang)
         access_rows.append([InlineKeyboardButton(access_label, callback_data=ACTION_ACCESS_ENTER)])
-    return InlineKeyboardMarkup(
-        access_rows
-        + [
+    rows = access_rows + [
+        [
+            InlineKeyboardButton(
+                translator.get_string(web_key, lang), callback_data=ACTION_TOGGLE_WEB
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                translator.get_string(
+                    "settings_language_button",
+                    lang,
+                    value=LANGUAGE_DISPLAY.get(lang, lang.upper()),
+                ),
+                callback_data=ACTION_SHOW_LANGUAGES,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                translator.get_string("settings_persona_button", lang, value=persona_label),
+                callback_data=ACTION_SHOW_PERSONAS,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                translator.get_string("settings_memory_button", lang, value=memory_label),
+                callback_data=ACTION_SHOW_MEMORY,
+            )
+        ],
+    ]
+    if _feedback_targets(context):
+        rows = [
+            *rows,
             [
                 InlineKeyboardButton(
-                    translator.get_string(web_key, lang), callback_data=ACTION_TOGGLE_WEB
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    translator.get_string(
-                        "settings_language_button",
-                        lang,
-                        value=LANGUAGE_DISPLAY.get(lang, lang.upper()),
-                    ),
-                    callback_data=ACTION_SHOW_LANGUAGES,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    translator.get_string("settings_persona_button", lang, value=persona_label),
-                    callback_data=ACTION_SHOW_PERSONAS,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    translator.get_string("settings_memory_button", lang, value=memory_label),
-                    callback_data=ACTION_SHOW_MEMORY,
+                    translator.get_string("settings_feedback_button", lang),
+                    callback_data=ACTION_WRITE_FEEDBACK,
                 )
             ],
         ]
-    )
+    return InlineKeyboardMarkup(rows)
 
 
 async def _render_settings_hub(query, context: ContextTypes.DEFAULT_TYPE, lang: str) -> None:
@@ -674,8 +688,125 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+def _feedback_targets(context: ContextTypes.DEFAULT_TYPE) -> tuple[int, ...]:
+    return tuple(context.application.bot_data.get("feedback_chat_ids") or ())
+
+
+async def _ask_for_feedback(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: str) -> None:
+    translator = context.application.bot_data["translator"]
+    context.chat_data.pop("awaiting_code", None)
+    context.chat_data["awaiting_feedback"] = time.time()
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=translator.get_string("feedback_prompt", lang),
+        reply_markup=ForceReply(),
+    )
+
+
+def _awaiting_feedback(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """The next text is feedback - for a while after the prompt, not forever."""
+
+    started = context.chat_data.get("awaiting_feedback")
+    if not started:
+        return False
+    if time.time() - float(started) > _FEEDBACK_PROMPT_SECONDS or not _feedback_targets(context):
+        context.chat_data.pop("awaiting_feedback", None)
+        return False
+    return True
+
+
+def _feedback_header(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Who wrote it, in plain text: enough to find the user, nothing from the dialogue."""
+
+    user = update.effective_user
+    chat = update.effective_chat
+    name = " ".join(
+        part
+        for part in (getattr(user, "first_name", None), getattr(user, "last_name", None))
+        if part
+    )
+    username = getattr(user, "username", None)
+    who = " ".join(part for part in (name, f"@{username}" if username else "") if part) or "?"
+    details = [f"id {getattr(user, 'id', '?')}"]
+    if getattr(chat, "id", None) != getattr(user, "id", None):
+        details.append(f"chat {chat.id}")
+    details.append(str(context.chat_data.get("language", "?")))
+    if _access_gate_on(context):
+        if _has_full_access(context):
+            details.append("🔑 " + _access_date(float(context.chat_data.get("paid_until") or 0.0)))
+        else:
+            details.append("🆓 free")
+    return f"💬 Brainy feedback\n{who} · {' · '.join(details)}"
+
+
+async def _forward_feedback(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """Send the user's text to the owner's chats; never to a model, never to a log."""
+
+    chat_id = update.effective_chat.id
+    lang = context.chat_data.get("language", "en")
+    bot_data = context.application.bot_data
+    translator = bot_data["translator"]
+    context.chat_data.pop("awaiting_feedback", None)
+    limiter = bot_data.setdefault(
+        "feedback_limiter", AttemptLimiter(limit=_FEEDBACK_PER_HOUR, window_seconds=3600.0)
+    )
+    if limiter.blocked(chat_id):
+        await context.bot.send_message(
+            chat_id=chat_id, text=translator.get_string("feedback_too_many", lang)
+        )
+        return
+    body = text.strip()
+    if len(body) > _FEEDBACK_MAX_CHARS:
+        body = body[:_FEEDBACK_MAX_CHARS] + "…"
+    message = f"{_feedback_header(update, context)}\n\n{body}"
+    delivered = 0
+    targets = _feedback_targets(context)
+    for target in targets:
+        try:
+            # Plain text on purpose: the user's words must not become markup.
+            await context.bot.send_message(chat_id=target, text=message)
+            delivered += 1
+        except Exception as exc:
+            logger.error("Feedback delivery failed target=%s type=%s", target, type(exc).__name__)
+    logger.info(
+        "Feedback forwarded chat=%s chars=%s delivered=%s/%s",
+        chat_id,
+        len(body),
+        delivered,
+        len(targets),
+    )
+    if not delivered:
+        await context.bot.send_message(
+            chat_id=chat_id, text=translator.get_string("feedback_failed", lang)
+        )
+        return
+    # The limiter counts sent feedback, not mistakes: five an hour per chat.
+    limiter.fail(chat_id)
+    await context.bot.send_message(
+        chat_id=chat_id, text=translator.get_string("feedback_sent", lang)
+    )
+
+
+async def feedback_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/feedback text sends it at once; a bare /feedback asks for it."""
+
+    if update.message is None:
+        return
+    chat_id = update.effective_chat.id
+    await _ensure_settings_loaded(context, chat_id)
+    lang = context.chat_data.get("language", "en")
+    # The text after the command, newlines kept: context.args would flatten them.
+    parts = (update.message.text or "").split(maxsplit=1)
+    body = parts[1] if len(parts) > 1 else ""
+    if body.strip():
+        await _forward_feedback(update, context, body)
+    else:
+        await _ask_for_feedback(context, chat_id, lang)
+
+
 async def _ask_for_code(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: str) -> None:
     translator = context.application.bot_data["translator"]
+    context.chat_data.pop("awaiting_feedback", None)
     context.chat_data["awaiting_code"] = True
     await context.bot.send_message(
         chat_id=chat_id,
@@ -870,6 +1001,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action == ACTION_OPEN_SETTINGS:
         await query.answer()
         await _render_settings_hub(query, context, lang)
+        return
+
+    if action == ACTION_WRITE_FEEDBACK:
+        await query.answer()
+        if _feedback_targets(context):
+            await _ask_for_feedback(context, chat_id, lang)
         return
 
     if action == ACTION_ACCESS_ENTER:
@@ -1917,6 +2054,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await start(update, context)
         return
 
+    # Feedback first: the user pressed "send feedback", so this text is for the
+    # developer, even if it quotes a code that did not work.
+    if _awaiting_feedback(context):
+        await _forward_feedback(update, context, message_text)
+        return
+
     if await _intercept_codes(update, context, message_text):
         return
 
@@ -2646,6 +2789,8 @@ def _register_handlers(application) -> None:
         application.add_handler(CommandHandler("image", image_command, block=False))
     if application.bot_data.get("access_store") is not None:
         application.add_handler(CommandHandler("code", code_command))
+    if application.bot_data.get("feedback_chat_ids"):
+        application.add_handler(CommandHandler("feedback", feedback_command))
 
 
 async def _best_effort_cleanup(label: str, operation) -> None:
@@ -2756,6 +2901,7 @@ async def main_async() -> None:
     application.bot_data["translator"] = translator
     application.bot_data["settings_repo"] = settings_repo
     application.bot_data["access_store"] = access_store
+    application.bot_data["feedback_chat_ids"] = config.SETTINGS.feedback_chat_ids
     application.bot_data["request_queue"] = request_queue
     application.bot_data["chat_locks"] = {}
     application.bot_data["llm_semaphore"] = llm_semaphore
@@ -2850,6 +2996,8 @@ async def main_async() -> None:
                 commands.insert(1, BotCommand("image", "Picture from a description"))
             if access_store is not None:
                 commands.append(BotCommand("code", "Enter an access code"))
+            if config.SETTINGS.feedback_chat_ids:
+                commands.append(BotCommand("feedback", "Write to the developer"))
             await application.bot.set_my_commands(commands)
         except telegram.error.TelegramError as exc:
             logger.warning("set_my_commands failed type=%s", type(exc).__name__)
