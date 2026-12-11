@@ -11,8 +11,16 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from brainy_core import ChatResult, ChatStreamEvent, ProviderModel, RouteIntent, ToolCall
+from brainy_core import (
+    ChatMessage,
+    ChatResult,
+    ChatStreamEvent,
+    ProviderModel,
+    RouteIntent,
+    ToolCall,
+)
 from brainy_core.image_tool import TOOL_GENERATE_IMAGE as IMAGE_TOOL
+from brainy_core.documents import ExtractedDocument
 from brainy_core.images import DailyAttemptLimiter, GeneratedImage, ImageError
 from brainy_core.scheduling import StablePriorityQueue
 
@@ -88,7 +96,9 @@ def _load_bot_with_telegram_stub():
     )
 
     telegram_constants = types.ModuleType("telegram.constants")
-    telegram_constants.ChatAction = SimpleNamespace(TYPING="typing", UPLOAD_PHOTO="upload_photo")
+    telegram_constants.ChatAction = SimpleNamespace(
+        TYPING="typing", UPLOAD_PHOTO="upload_photo", UPLOAD_DOCUMENT="upload_document"
+    )
     telegram_constants.ParseMode = SimpleNamespace(MARKDOWN_V2="MarkdownV2")
 
     telegram_error = types.ModuleType("telegram.error")
@@ -1380,6 +1390,221 @@ class MemorySettingsTests(unittest.TestCase):
                 value=(bot._MEMORY_SHORT[budget] or "").lstrip("~"),
             )
             self.assertTrue(text.strip(), budget)
+
+
+def _silent_after_tool(chat):
+    """Wrap a provider so the call that follows a tool result returns no text.
+
+    That is the "the model drew it and said nothing" shape, which must still
+    deliver the artefact.
+    """
+
+    async def wrapped(request: object) -> ChatResult:
+        if any(message.role == "tool" for message in request.messages):
+            return ChatResult(
+                text="", model=ProviderModel("fake", "file-model", False), latency_ms=5
+            )
+        return await chat(request)
+
+    return wrapped
+
+
+class _FileProvider:
+    """A tool-capable provider that sends one file, then answers."""
+
+    supports_tools = True
+
+    def __init__(self, content: str = "# Отчёт\n\nстрока один\n") -> None:
+        self.content = content
+        self.requests: list[object] = []
+
+    @property
+    def model(self) -> ProviderModel:
+        return ProviderModel(provider="fake", name="file-model", is_local=False)
+
+    async def chat(self, request: object) -> ChatResult:
+        self.requests.append(request)
+        if not request.tools:
+            # The writer call: no tools at all, so this is the file's content.
+            return ChatResult(text=self.content, model=self.model, latency_ms=5)
+        messages = request.messages
+        answered = any(message.role == "tool" for message in messages)
+        last = messages[-1]
+        if (
+            not answered
+            and last.role == "user"
+            and ("файл" in last.content or "file" in last.content.lower())
+        ):
+            return ChatResult(
+                text="",
+                model=self.model,
+                latency_ms=10,
+                tool_calls=(
+                    ToolCall(
+                        id="call-file",
+                        name="send_file",
+                        arguments='{"filename": "report.md", "brief": "the quarterly report"}',
+                    ),
+                ),
+            )
+        return ChatResult(text="Готово, файл во вложении.", model=self.model, latency_ms=20)
+
+
+class FileToolReplyTests(unittest.IsolatedAsyncioTestCase):
+    def _context(self, provider, *, files: bool = True, images: bool = False) -> object:
+        bot_data: dict[str, object] = {
+            "translator": _Translator(),
+            "llm_semaphore": asyncio.Semaphore(1),
+            "inference_provider": provider,
+            "image_tool_budget": (
+                bot.ImageToolBudget(
+                    _ImageGeneratorStub(), DailyAttemptLimiter(5), asyncio.Semaphore(1)
+                )
+                if images
+                else None
+            ),
+        }
+        if files:
+            bot_data["file_output_enabled"] = True
+        return SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(bot_data=bot_data),
+        )
+
+    def _update(self, message, chat_id: int = 501, user_id: int = 77):
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(id=chat_id),
+            effective_user=SimpleNamespace(id=user_id, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+
+    async def _ask(self, context, update, query: str, *, documents=()) -> list[str]:
+        final: list[str] = []
+
+        async def capture_final(update_arg, text: str, **kwargs: object) -> None:
+            final.append(text)
+
+        with patch.object(bot, "send_rich", capture_final):
+            await bot.fast_reply_handler(update, context, query, documents=documents)
+        return final
+
+    async def asyncSetUp(self) -> None:
+        bot.clear(getattr(self, "CHAT_ID", 501))
+
+    async def test_a_file_the_model_writes_goes_to_the_chat_that_asked(self) -> None:
+        provider = _FileProvider()
+        message = _ImageMessage()
+        context = self._context(provider)
+        update = self._update(message)
+
+        final = await self._ask(context, update, "сделай отчёт файлом")
+
+        self.assertEqual(len(message.documents), 1)
+        document, kwargs = message.documents[0]
+        self.assertEqual(document.filename, "report.md")
+        self.assertIn("report.md", kwargs["caption"])
+        self.assertEqual(message.photos, [])
+        self.assertIn("Готово", final[0])
+        self.assertIn("📄", final[0])
+
+    async def test_the_model_gets_the_file_content_it_wrote_from_the_writer(self) -> None:
+        provider = _FileProvider()
+        message = _ImageMessage()
+        context = self._context(provider)
+        update = self._update(message)
+
+        await self._ask(context, update, "сделай отчёт файлом")
+
+        writer_request = provider.requests[1]
+        self.assertEqual(writer_request.tools, ())
+        self.assertEqual(writer_request.max_output_tokens, 8000)
+        self.assertIn("report.md", writer_request.messages[-1].content)
+        self.assertIn("quarterly report", writer_request.messages[-1].content)
+        # The file's bytes are what the writer produced, wrapped in markdown.
+        document, _ = message.documents[0]
+        self.assertEqual(document.file.getvalue(), "# Отчёт\n\nстрока один\n".encode())
+
+    async def test_file_and_drawing_tools_share_one_decision_call(self) -> None:
+        provider = _FileProvider()
+        message = _ImageMessage()
+        context = self._context(provider, files=True, images=True)
+        update = self._update(message)
+
+        await self._ask(context, update, "нарисуй лису и пришли файл")
+
+        offered = [spec.name for spec in provider.requests[0].tools]
+        self.assertEqual(sorted(offered), ["generate_image", "send_file"])
+
+    async def test_without_file_output_no_file_tool_is_offered(self) -> None:
+        provider = _FileProvider()
+        message = _ImageMessage()
+        context = self._context(provider, files=False)
+        update = self._update(message)
+
+        await self._ask(context, update, "сделай отчёт файлом")
+
+        self.assertEqual(provider.requests[0].tools, ())
+        self.assertEqual(message.documents, [])
+
+    async def test_a_file_without_a_sentence_still_arrives(self) -> None:
+        provider = _FileProvider()
+        provider.chat = _silent_after_tool(provider.chat)  # type: ignore[assignment]
+        message = _ImageMessage()
+        context = self._context(provider)
+        update = self._update(message)
+
+        final = await self._ask(context, update, "сделай отчёт файлом")
+
+        self.assertEqual(len(message.documents), 1)
+        self.assertIn("report.md", final[0])
+
+    async def test_the_writer_sees_the_previous_answer(self) -> None:
+        provider = _FileProvider(content="готово\n")
+        message = _ImageMessage()
+        context = self._context(provider)
+        update = self._update(message)
+        bot.add_turn(
+            501,
+            ChatMessage(role="user", content="сколько будет 2+2?"),
+            ChatMessage(role="assistant", content="Четыре."),
+        )
+
+        await self._ask(context, update, "сохрани ответ в файл")
+
+        writer_request = provider.requests[1]
+        self.assertIn("Четыре.", writer_request.messages[-1].content)
+
+    async def test_an_uploaded_document_reaches_the_writer(self) -> None:
+        provider = _FileProvider(content="def f():\n    return 1\n")
+        message = _ImageMessage()
+        context = self._context(provider)
+        update = self._update(message)
+        document = ExtractedDocument(name="calc.py", kind="py", text="def f(): return 1")
+
+        await self._ask(context, update, "доработай и пришли файл", documents=(document,))
+
+        writer_request = provider.requests[1]
+        self.assertIn("def f(): return 1", writer_request.messages[-1].content)
+
+    async def test_each_chat_gets_only_its_own_file(self) -> None:
+        # The recipient is the message that produced the update, so two chats
+        # asking the same thing get two independent deliveries and nothing else.
+        provider = _FileProvider()
+        first, second = _ImageMessage(), _ImageMessage()
+        context = self._context(provider)
+
+        await self._ask(context, self._update(first, chat_id=601, user_id=1), "сделай отчёт файлом")
+        await self._ask(
+            context, self._update(second, chat_id=602, user_id=2), "сделай отчёт файлом"
+        )
+
+        self.assertEqual(len(first.documents), 1)
+        self.assertEqual(len(second.documents), 1)
+        self.assertIsNot(first.documents[0][0], second.documents[0][0])
+        self.assertEqual(first.photos, [])
+        self.assertEqual(second.photos, [])
 
 
 class _BudgetedDocumentTests(unittest.IsolatedAsyncioTestCase):

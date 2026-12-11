@@ -11,7 +11,14 @@ dependencies = [
     "httpx>=0.28,<1",
     "openai-whisper>=20231117",
     "openpyxl>=3.1,<4",
+    # A file the model writes is rendered here: PDF layout and its TrueType
+    # subsetting. reportlab carries Pillow for image handling it never uses here.
+    "pillow>=13,<14",
     "pypdf>=5.1,<7",
+    # Markdown events for the block model behind docx/xlsx/pdf/html export.
+    # telegramify-markdown already pulls it in; naming it keeps the import honest.
+    "pyromark>=0.9,<1",
+    "reportlab>=5.1,<6",
     "python-telegram-bot[job-queue]>=22.8,<23",
     "telegramify-markdown>=1.2,<2",
     "torch>=2.3,<3",

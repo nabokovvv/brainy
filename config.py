@@ -76,6 +76,9 @@ class Settings:
     image_size: str
     image_daily_limit: int
     image_user_daily_limit: int
+    # A file the model writes is built in memory and sent as a document. Off
+    # turns the send_file tool off entirely; the chat answer is unaffected.
+    file_output_enabled: bool
     whisper_model: str
     whisper_backend: str
     whisper_cpp_executable: str
@@ -149,6 +152,7 @@ class Settings:
             image_daily_limit=_env_int(
                 source.get("IMAGE_DAILY_LIMIT"), default=200, name="IMAGE_DAILY_LIMIT"
             ),
+            file_output_enabled=_env_bool(source.get("FILE_OUTPUT_ENABLED"), default=True),
             image_user_daily_limit=_env_int(
                 source.get("IMAGE_USER_DAILY_LIMIT"),
                 default=5,

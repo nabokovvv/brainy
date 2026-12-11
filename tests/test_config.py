@@ -204,6 +204,12 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
             Settings.from_env({"WEB_AGENT_ENABLED": "maybe"})
 
+    def test_file_output_is_on_by_default_and_can_be_switched_off(self) -> None:
+        self.assertTrue(Settings.from_env({}).file_output_enabled)
+        self.assertFalse(Settings.from_env({"FILE_OUTPUT_ENABLED": "false"}).file_output_enabled)
+        with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
+            Settings.from_env({"FILE_OUTPUT_ENABLED": "later"})
+
     def test_invalid_web_enabled_default_flag_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "Invalid boolean"):
             Settings.from_env({"WEB_ENABLED_DEFAULT": "sometimes"})

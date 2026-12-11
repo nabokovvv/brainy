@@ -73,7 +73,11 @@ from brainy_core.providers import (
     OllamaProvider,
     OpenAICompatibleRemoteProvider,
 )
-from brainy_core.image_tool import ImageReply, ImageToolAgent
+from brainy_core.assistant_prompt import build_system_prompt
+from brainy_core.file_export import FilePayload
+from brainy_core.file_tool import FileWriter, file_agent_tool, make_write_file
+from brainy_core.image_tool import image_agent_tool
+from brainy_core.tool_agent import AgentReply, ToolAgent
 from brainy_core.images import (
     REASON_FILTERED as IMAGE_REASON_FILTERED,
     REASON_LIMIT as IMAGE_REASON_LIMIT,
@@ -1096,16 +1100,17 @@ async def fast_reply_handler(
         if provider is None:
             raise RuntimeError("Inference provider is not configured")
         drawn: tuple[GeneratedImage, ...] = ()
+        files: tuple[FilePayload, ...] = ()
         history = _history_for(
             context,
             chat_id,
             reserve_chars=_reserved_chars(query, extracted, images),
         )
-        # Outside the inference gate on purpose: the picture itself takes seconds,
-        # and holding the one slot that every other chat waits for would make one
-        # drawing stall the whole bot. The agent takes the gate around its own
-        # model calls instead.
-        drawn_reply = await _image_tool_reply(
+        # Outside the inference gate on purpose: a picture takes seconds and a
+        # file takes a second model call, and holding the one slot that every
+        # other chat waits for would make one of them stall the whole bot. The
+        # agent takes the gate around each of its own model calls instead.
+        tools_reply = await _tools_reply(
             update,
             context,
             provider,
@@ -1114,19 +1119,21 @@ async def fast_reply_handler(
             history=history,
             # A photo or a document is the subject of the question, so the
             # message is answered in one request that carries both the
-            # attachment and the tool - splitting them dropped the file.
+            # attachment and the tools - splitting them dropped the file.
             user_message=_fast_user_turn(query, lang, context, images, extracted),
             system_suffix=DOCUMENT_NOTE if extracted else "",
-            allow_images=True,
+            allow_tools=True,
+            material=_writer_material(extracted, history),
             llm_gate=llm_semaphore,
             on_text=lambda text: _queue_latest_draft(draft_updates, strip_think(text) or ""),
         )
-        if drawn_reply is not None:
-            final_answer = drawn_reply.text
-            drawn = drawn_reply.images
-            model_name = drawn_reply.model_name
+        if tools_reply is not None:
+            final_answer = tools_reply.text
+            drawn = tools_reply.images
+            files = tools_reply.files
+            model_name = tools_reply.model_name
             model_provider = getattr(getattr(provider, "model", None), "provider", "")
-            latency_ms = drawn_reply.latency_ms
+            latency_ms = tools_reply.latency_ms
         else:
             async with llm_semaphore:
                 # No tools here: the drawing tool is offered by the agent path
@@ -1157,15 +1164,23 @@ async def fast_reply_handler(
 
         final_answer = re.sub(r"<think>.*?</think>", "", final_answer, flags=re.S | re.I).strip()
 
-        if not final_answer and not drawn:
+        if not final_answer and not drawn and not files:
             await update.message.reply_text(translator.get_string("error_fast_reply_empty", lang))
             return
 
         for image in drawn:
             await _send_drawn_image(update, image, lang)
+        for payload in files:
+            await _send_payload_file(update, payload, lang)
         if not final_answer:
-            return
-        await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
+            if not files:
+                return
+            # The file went out, so the turn is not empty: record something the
+            # next question can refer to instead of skipping the turn entirely.
+            final_answer = "📄 " + ", ".join(payload.filename for payload in files)
+            await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
+        else:
+            await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
 
         # Document text stays out of the in-memory history: it is far larger than
         # the memory budget and would evict every earlier turn.
@@ -1178,7 +1193,7 @@ async def fast_reply_handler(
         latency_badge = _reply_footer(
             context,
             lang,
-            icon="🎨" if drawn else "⚡",
+            icon="📄" if files else ("🎨" if drawn else "⚡"),
             seconds=latency_ms / 1000,
             model_name=model_name,
         )
@@ -2096,7 +2111,33 @@ def _image_limit_key(update: Update) -> int:
     return user.id if user is not None and not user.is_bot else update.effective_chat.id
 
 
-async def _image_tool_reply(
+def _file_output_enabled(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    return bool(context.application.bot_data.get("file_output_enabled"))
+
+
+def _writer_material(extracted, history) -> str:
+    """What the writer may use: the attachments, and the answer being saved.
+
+    A user who says "save this as a file" is pointing at the previous answer, so
+    it has to travel with the request; the attachments do too, because "rewrite
+    my script and send it back" is the same shape of request.
+    """
+
+    parts: list[str] = []
+    for document in extracted:
+        parts.append(f"{document.header}\n{document.text}")
+    last_answer = next(
+        (message.content for message in reversed(tuple(history)) if message.role == "assistant"),
+        "",
+    )
+    if last_answer.strip():
+        parts.append(
+            f"The assistant's previous answer, which the user may be referring to:\n{last_answer}"
+        )
+    return "\n\n".join(parts)
+
+
+async def _tools_reply(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     provider,
@@ -2104,61 +2145,126 @@ async def _image_tool_reply(
     lang: str,
     *,
     history,
-    allow_images: bool,
+    allow_tools: bool,
     on_text,
     llm_gate=None,
     user_message: ChatMessage | None = None,
     system_suffix: str = "",
-) -> ImageReply | None:
-    """Let the model decide whether to draw; ``None`` means answer without it.
+    material: str = "",
+) -> AgentReply | None:
+    """One model call that may draw a picture, write a file, or simply answer.
 
-    A provider failure here is not fatal: the caller answers through the ordinary
-    path, so a model that cannot do tools never costs the user a reply.
+    ``None`` means the tools were not offered at all (disabled, no allowance, a
+    provider without tools) and the caller answers through the ordinary path.
+
+    A provider failure here is not fatal: the caller answers without the tools,
+    so a model that cannot do them never costs the user a reply.
     """
 
-    budget = context.application.bot_data.get("image_tool_budget")
-    if budget is None or not getattr(provider, "supports_tools", False) or not allow_images:
+    if not allow_tools or not getattr(provider, "supports_tools", False):
         return None
-    # Offering the tool when the allowance or the queue cannot take one more
-    # picture makes a reasoning model spend its whole output budget on a tool
-    # call it will never be allowed to make, and the user gets an empty answer.
+    bot_data = context.application.bot_data
+    tools = []
+
+    budget = bot_data.get("image_tool_budget")
+    can_draw = False
     limit_key = _image_limit_key(update)
-    if budget.pending >= _IMAGE_MAX_PENDING or budget.limiter.remaining(limit_key) <= 0:
+    if budget is not None:
+        # Offering the tool when the allowance or the queue cannot take one more
+        # picture makes a reasoning model spend its whole output budget on a tool
+        # call it will never be allowed to make, and the user gets nothing.
+        can_draw = budget.pending < _IMAGE_MAX_PENDING and budget.limiter.remaining(limit_key) > 0
+        if can_draw:
+            tools.append(image_agent_tool(lambda prompt: budget.generate(limit_key, prompt)))
+
+    can_send_file = _file_output_enabled(context)
+    if can_send_file:
+        writer = FileWriter(provider, llm_gate=llm_gate)
+        write_content = make_write_file(
+            writer,
+            query=query,
+            material=material,
+            language=lang,
+            on_text=on_text,
+        )
+        tools.append(file_agent_tool(write_content))
+    if not tools:
         return None
+
     chat_id = update.effective_chat.id
+    action = (
+        ChatAction.UPLOAD_PHOTO if can_draw and not can_send_file else ChatAction.UPLOAD_DOCUMENT
+    )
 
     def show_progress() -> None:
-        # Cosmetic: a lost status indicator must not cost the picture.
-        task = asyncio.create_task(context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO))
+        # Cosmetic: a lost status indicator must not cost the picture or the file.
+        task = asyncio.create_task(context.bot.send_chat_action(chat_id, action))
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
 
-    agent = ImageToolAgent(
-        provider, lambda prompt: budget.generate(limit_key, prompt), llm_gate=llm_gate
+    agent = ToolAgent(
+        provider,
+        tools,
+        system_prompt=lambda language: build_system_prompt(
+            language,
+            _current_persona(context),
+            can_draw=can_draw,
+            can_send_file=can_send_file,
+        ),
+        llm_gate=llm_gate,
     )
     try:
         return await agent.run(
             query,
             lang,
-            persona=_current_persona(context),
             history=history,
             user_message=user_message,
             system_suffix=system_suffix,
-            allow_images=True,
             on_progress=show_progress,
             on_text=on_text,
         )
     except ProviderError as exc:
-        logger.warning(
-            "Image tool reply failed code=%s; answering without the tool", exc.code.value
-        )
+        logger.warning("Tool reply failed code=%s; answering without tools", exc.code.value)
         return None
     except Exception as exc:
         # Any other failure (a bug, a cancelled task, a provider that broke its
-        # own contract) must cost the tool, never the whole reply.
-        logger.error(
-            "Image tool reply crashed type=%s; answering without the tool", type(exc).__name__
-        )
+        # own contract) must cost the tools, never the whole reply.
+        logger.error("Tool reply crashed type=%s; answering without tools", type(exc).__name__)
         return None
+
+
+async def _send_payload_file(update: Update, payload: FilePayload, lang: str) -> None:
+    """Send one built file to the chat that asked for it, never anywhere else.
+
+    The recipient is the message that produced this update. The model names the
+    file and decides what goes in it, but it never picks a chat, and the bytes are
+    assembled here from memory - a file cannot be carried over from another turn.
+    """
+
+    message = getattr(update, "effective_message", None) or update.message
+    if message is None:
+        return
+    size_kb = max(1, round(payload.byte_size / 1024))
+    caption = f"📄 {payload.filename} · {size_kb} KB"
+
+    def fresh_file() -> InputFile:
+        # python-telegram-bot consumes the file object it is handed, so every
+        # retry needs its own.
+        return InputFile(io.BytesIO(payload.data), filename=payload.filename)
+
+    try:
+        await _send_with_retry(
+            lambda: message.reply_document(fresh_file(), caption=caption, do_quote=False)
+        )
+    except Exception as exc:
+        # The sentence the model wrote is still worth sending; only the file is
+        # lost, and it is logged without its content.
+        logger.error(
+            "File could not be delivered chat=%s format=%s bytes=%d type=%s",
+            update.effective_chat.id,
+            payload.format,
+            payload.byte_size,
+            type(exc).__name__,
+        )
 
 
 async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) -> None:
@@ -2424,6 +2530,8 @@ async def main_async() -> None:
         )
     application.bot_data["image_generator"] = image_generator
     application.bot_data["image_tool_budget"] = image_budget
+    application.bot_data["file_output_enabled"] = config.SETTINGS.file_output_enabled
+    logger.info("File output enabled=%s", config.SETTINGS.file_output_enabled)
     logger.info(
         "Image generation enabled=%s models=%s",
         image_generator is not None,
