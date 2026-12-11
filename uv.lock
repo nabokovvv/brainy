@@ -230,6 +230,8 @@ name = "brainy-bot"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "aiohttp" },
+    { name = "beautifulsoup4" },
     { name = "charset-normalizer" },
     { name = "defusedxml" },
     { name = "httpx" },
@@ -246,8 +248,6 @@ dependencies = [
 
 [package.optional-dependencies]
 research = [
-    { name = "aiohttp" },
-    { name = "beautifulsoup4" },
     { name = "scikit-learn" },
     { name = "sentence-transformers" },
     { name = "spacy" },
@@ -265,8 +265,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", marker = "extra == 'research'", specifier = ">=3.12,<4" },
-    { name = "beautifulsoup4", marker = "extra == 'research'", specifier = ">=4.13,<5" },
+    { name = "aiohttp", specifier = ">=3.12,<4" },
+    { name = "beautifulsoup4", specifier = ">=4.13,<5" },
     { name = "charset-normalizer", specifier = ">=3.4,<4" },
     { name = "defusedxml", specifier = ">=0.7,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },

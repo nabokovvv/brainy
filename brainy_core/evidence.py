@@ -172,22 +172,16 @@ class GroundedSynthesizer:
         language: str,
         bundle: EvidenceBundle,
         *,
-        detailed: bool = False,
         persona: str = DEFAULT_PERSONA,
         history: Sequence[ChatMessage] = (),
     ) -> ChatRequest:
         context = "\n\n".join(item.text for item in bundle.items)
-        answer_style = (
-            "Give a thorough, well-structured answer. Compare sources when they disagree and "
-            "state important limitations. "
-            if detailed
-            else "Keep the answer concise unless detail is necessary. "
-        )
         system_prompt = with_persona(
             "You are Brainy, a helpful multilingual Telegram assistant with web access. "
             "Answer the question using only the web context below. If the context does not "
             "contain the answer, say so briefly instead of guessing. Reply in the language "
-            f"identified by code '{language}'. Write plain prose only. " + answer_style,
+            f"identified by code '{language}'. Write plain prose only. "
+            "Keep the answer concise unless detail is necessary. ",
             persona,
         )
         user_prompt = f"Question: {query}\n\nWeb context:\n{context}"
@@ -197,7 +191,7 @@ class GroundedSynthesizer:
                 *history,
                 ChatMessage(role="user", content=user_prompt),
             ),
-            max_output_tokens=1000 if detailed else 700,
+            max_output_tokens=700,
             temperature=0.2,
         )
 

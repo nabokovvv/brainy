@@ -6,6 +6,10 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { file = "LICENSE" }
 dependencies = [
+    # Web ON reads the top pages of every search: aiohttp fetches them (public
+    # addresses only, size and time bounded), beautifulsoup4 pulls out the text.
+    "aiohttp>=3.12,<4",
+    "beautifulsoup4>=4.13,<5",
     "charset-normalizer>=3.4,<4",
     "defusedxml>=0.7,<1",
     "httpx>=0.28,<1",
@@ -25,11 +29,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Dormant research tools. They are preserved for the future Web ON path but are not
-# imported or installed by the local fast-chat runtime.
+# Dormant research tools (reranker, entity detection). Not imported or installed
+# by the bot runtime.
 research = [
-    "aiohttp>=3.12,<4",
-    "beautifulsoup4>=4.13,<5",
     "scikit-learn>=1.7,<2",
     "sentence-transformers>=5,<6",
     "spacy>=3.8,<4",

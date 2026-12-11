@@ -108,17 +108,6 @@ class EvidenceGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.messages[-1].role, "user")
         self.assertIn("Web context:", request.messages[-1].content)
 
-    async def test_detailed_synthesis_has_a_larger_bounded_output(self):
-        bundle = await SearchGateway(FakeSearch()).build_bundle(SearchQuery("question", "en"))
-        synthesizer = GroundedSynthesizer(FakeInference())
-
-        regular = synthesizer.build_request("question", "en", bundle)
-        detailed = synthesizer.build_request("question", "en", bundle, detailed=True)
-
-        self.assertEqual(regular.max_output_tokens, 700)
-        self.assertEqual(detailed.max_output_tokens, 1000)
-        self.assertIn("Compare sources", detailed.messages[0].content)
-
     async def test_synthesis_strips_think_trace_and_rejects_empty(self):
         bundle = await SearchGateway(FakeSearch()).build_bundle(SearchQuery("question", "ru"))
         answer = await GroundedSynthesizer(

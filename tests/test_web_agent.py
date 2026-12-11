@@ -103,7 +103,37 @@ class FakePages:
         return [FakeChunk(self._text, urls[0])] if self._text else []
 
 
+class PagesByUrl:
+    """Each URL has its own chunks, delay or failure; records what was loaded."""
+
+    def __init__(self, pages: dict) -> None:
+        self.pages = pages
+        self.loaded: list[str] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def load(self, urls):
+        (url,) = urls
+        self.loaded.append(url)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            page = self.pages.get(url, ())
+            if isinstance(page, Exception):
+                raise page
+            if isinstance(page, float):
+                await asyncio.sleep(page)
+                return [FakeChunk("Too late.", url)]
+            await asyncio.sleep(0)
+            return [FakeChunk(text, url) for text in page]
+        finally:
+            self.in_flight -= 1
+
+
 def _agent(provider, search=None, pages=None, **kwargs) -> WebAgent:
+    # The older tests are about the model's own tool calls; pages read by the
+    # search itself have their own tests below.
+    kwargs.setdefault("auto_read_pages", 0)
     return WebAgent(
         provider,
         search or FakeSearch(),
@@ -115,6 +145,129 @@ def _agent(provider, search=None, pages=None, **kwargs) -> WebAgent:
 
 def _tool_messages(request) -> list[ChatMessage]:
     return [message for message in request.messages if message.role == "tool"]
+
+
+class SearchReadsPagesTests(unittest.IsolatedAsyncioTestCase):
+    """Every search reads its top pages by itself; the model sees the matching parts."""
+
+    RESULTS = (
+        SearchResult("Курс евро ЦБ", "https://cbr.example.ru/rates", "Курс евро около 92.", 1, "f"),
+        SearchResult("Курсы валют", "https://cbr.example.ru/other", "Ещё курсы.", 2, "f"),
+        SearchResult("Новости", "https://news.example.com/eur", "Евро подорожал.", 3, "f"),
+        SearchResult("Блог", "https://blog.example.org/eur", "Мнение.", 4, "f"),
+        SearchResult("Форум", "https://forum.example.net/eur", "Обсуждение.", 5, "f"),
+    )
+
+    def _run(self, pages, **kwargs):
+        provider = ScriptedProvider(_calls(_search_call("курс евро ЦБ")), _answer("90,06 ₽."))
+        agent = WebAgent(
+            provider,
+            FakeSearch(results=self.RESULTS),
+            page_loader=pages.load,
+            clock=lambda: FIXED_NOW,
+            **kwargs,
+        )
+        return provider, agent
+
+    async def test_top_pages_one_per_site_are_read_and_their_matching_part_is_shown(self) -> None:
+        pages = PagesByUrl(
+            {
+                "https://cbr.example.ru/rates": [
+                    "Сайт о погоде и спорте в регионе. " * 20,
+                    "Официальный курс евро ЦБ на 11.12.2026 — 90,0556 рубля.",
+                ],
+                "https://news.example.com/eur": ["Евро подорожал к рублю на бирже."],
+                "https://blog.example.org/eur": ["Мой курс евро — 95."],
+            }
+        )
+        provider, agent = self._run(pages, auto_read_chars=500)
+
+        answer = await agent.run("Какой официальный курс евро ЦБ?", "ru")
+
+        # Same site twice in the results: only its first page is read.
+        self.assertEqual(
+            pages.loaded,
+            [
+                "https://cbr.example.ru/rates",
+                "https://news.example.com/eur",
+                "https://blog.example.org/eur",
+            ],
+        )
+        self.assertEqual(pages.max_in_flight, 3)
+        tool_output = provider.requests[1].messages[-1].content
+        first_block = tool_output.split("\n\n")[0]
+        self.assertIn("Page excerpt:", first_block)
+        self.assertIn("90,0556", first_block)
+        # A long unrelated part does not fit next to the matching one and is dropped.
+        self.assertNotIn("погоде", first_block)
+        self.assertNotIn("Page excerpt", tool_output.split("\n\n")[1])
+        self.assertEqual(answer.pages_read, 3)
+        self.assertEqual(
+            [(s.url, s.read) for s in answer.sources][:3],
+            [
+                ("https://cbr.example.ru/rates", True),
+                ("https://news.example.com/eur", True),
+                ("https://blog.example.org/eur", True),
+            ],
+        )
+
+    async def test_a_slow_or_broken_page_does_not_hold_up_the_answer(self) -> None:
+        pages = PagesByUrl(
+            {
+                "https://cbr.example.ru/rates": 5.0,
+                "https://news.example.com/eur": RuntimeError("boom"),
+                "https://blog.example.org/eur": ["Курс евро в блоге — 95."],
+            }
+        )
+        provider, agent = self._run(pages, auto_read_timeout_seconds=0.05)
+
+        started = asyncio.get_running_loop().time()
+        answer = await agent.run("курс евро", "ru")
+        elapsed = asyncio.get_running_loop().time() - started
+
+        self.assertLess(elapsed, 1.0)
+        tool_output = provider.requests[1].messages[-1].content
+        self.assertEqual(tool_output.count("Page excerpt:"), 1)
+        self.assertIn("95", tool_output)
+        self.assertEqual(answer.text, "90,06 ₽.")
+        self.assertEqual(answer.pages_read, 1)
+
+    async def test_excerpt_is_bounded_and_the_model_may_still_read_the_page_in_full(self) -> None:
+        long_page = ["курс евро " + "слово " * 400] * 6
+        pages = PagesByUrl({"https://cbr.example.ru/rates": long_page})
+        provider = ScriptedProvider(
+            _calls(_search_call("курс евро")),
+            _calls(_read_call("https://cbr.example.ru/rates")),
+            _answer("Готово."),
+        )
+        agent = WebAgent(
+            provider,
+            FakeSearch(results=self.RESULTS[:1]),
+            page_loader=pages.load,
+            clock=lambda: FIXED_NOW,
+            auto_read_chars=800,
+        )
+
+        answer = await agent.run("курс евро", "ru")
+
+        excerpt = provider.requests[1].messages[-1].content.split("Page excerpt: ", 1)[1]
+        self.assertLessEqual(len(excerpt), 800)
+        self.assertEqual(pages.loaded, ["https://cbr.example.ru/rates"] * 2)
+        self.assertEqual(answer.pages_read, 1)
+
+    async def test_no_page_loader_or_zero_pages_means_snippets_only(self) -> None:
+        pages = PagesByUrl({"https://cbr.example.ru/rates": ["курс евро 90"]})
+        provider, agent = self._run(pages, auto_read_pages=0)
+        await agent.run("курс евро", "ru")
+        self.assertEqual(pages.loaded, [])
+        self.assertNotIn("Page excerpt", provider.requests[1].messages[-1].content)
+
+    async def test_prompt_asks_for_official_figures_from_pages(self) -> None:
+        provider, agent = self._run(PagesByUrl({}))
+        await agent.run("курс евро", "ru")
+        system = provider.requests[0].messages[0].content
+        self.assertIn("excerpts rather than the snippets", system)
+        self.assertIn("prefer the official source", system)
 
 
 class WebAgentTests(unittest.IsolatedAsyncioTestCase):

@@ -795,7 +795,8 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("d.example", text)
         self.assertIn("🌐 ", text)
         self.assertIn("gpt-oss-120b", text)
-        self.assertIsNotNone(kwargs["reply_markup"])
+        # Pages are read on every search now: no "explore sources" button.
+        self.assertNotIn("reply_markup", kwargs)
         self.assertEqual(self.message.replies, [])
         self.assertEqual(agent.calls[0]["llm_gate"], context.application.bot_data["llm_semaphore"])
         history = bot.get_history(4242, 1000)
@@ -877,7 +878,7 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith("Hello!"))
         self.assertIn("⚡ ", text)
         self.assertNotIn("](http", text)
-        self.assertIsNone(kwargs["reply_markup"])
+        self.assertNotIn("reply_markup", kwargs)
 
     async def test_failed_web_is_reported_instead_of_an_unchecked_answer(self) -> None:
         agent = _FakeAgent(_agent_answer("Probably 1.80.", searches=1, search_errors=1))
@@ -893,7 +894,7 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         agent = _FakeAgent(ProviderUnavailableError("omnirouter", 503))
         fallback_calls: list[tuple[str, str]] = []
 
-        async def fake_grounded(update, context, query, *, language, deep=False) -> None:
+        async def fake_grounded(update, context, query, *, language) -> None:
             fallback_calls.append((query, language))
 
         with patch.object(bot, "grounded_web_reply_handler", fake_grounded):
@@ -906,7 +907,7 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_agent_uses_the_fixed_pipeline(self) -> None:
         fallback_calls: list[str] = []
 
-        async def fake_grounded(update, context, query, *, language, deep=False) -> None:
+        async def fake_grounded(update, context, query, *, language) -> None:
             fallback_calls.append(query)
 
         with patch.object(bot, "grounded_web_reply_handler", fake_grounded):
@@ -2528,6 +2529,31 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(context.chat_data["web_enabled"])
         self.assertEqual(context.bot.sent[-1][1]["text"], "access_locked:ru")
+
+    async def test_an_old_explore_sources_button_only_explains_and_disappears(self) -> None:
+        context = self._context(chat_data={"language": "ru", "web_enabled": True})
+        query = _CallbackQuery("ACTION_EXPLORE_SOURCES_0123456789ab")
+        answers: list[dict] = []
+        cleared: list[object] = []
+
+        async def answer(**kwargs: object) -> None:
+            answers.append(kwargs)
+
+        async def edit_message_reply_markup(*, reply_markup: object) -> None:
+            cleared.append(reply_markup)
+
+        query.answer = answer
+        query.edit_message_reply_markup = edit_message_reply_markup
+        update = SimpleNamespace(
+            callback_query=query, effective_chat=SimpleNamespace(id=self.CHAT_ID)
+        )
+        with patch.object(bot, "grounded_web_reply_handler") as grounded:
+            await bot.button(update, context)
+
+        self.assertEqual(answers, [{"text": "explore_sources_expired:ru"}])
+        self.assertEqual(cleared, [None])
+        grounded.assert_not_called()
+        self.assertEqual(context.bot.sent, [])
 
     async def test_an_old_web_button_in_free_mode_leaves_web_off(self) -> None:
         context = self._context(chat_data={"language": "ru", "web_enabled": False})

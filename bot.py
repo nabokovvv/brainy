@@ -105,7 +105,6 @@ from brainy_core.documents import (
 from brainy_core.query_planner import plan_search_queries
 from brainy_core.providers.web_search import RotatingSearchProvider, build_rotating_provider
 from brainy_core.scheduling import StablePriorityQueue
-from brainy_core.source_exploration import SourceExploration, SourceExplorationStore
 from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
 from brainy_core.voice import RumbleTranscriber, WhisperCppTranscriber, WhisperTranscriber
 from localization import Translator
@@ -151,7 +150,8 @@ ACTION_SHOW_LANGUAGES = "ACTION_SHOW_LANGUAGES"
 ACTION_SET_LANGUAGE = "ACTION_SET_LANGUAGE"
 ACTION_TOGGLE_WEB = "ACTION_TOGGLE_WEB"
 ACTION_FEEDBACK = "ACTION_FEEDBACK"
-ACTION_EXPLORE_SOURCES = "ACTION_EXPLORE_SOURCES"
+# Answers before 2026-12-11 carry this button; pages are now read on every search.
+LEGACY_EXPLORE_SOURCES = "ACTION_EXPLORE_SOURCES_"
 ACTION_SHOW_PERSONAS = "ACTION_SHOW_PERSONAS"
 ACTION_SET_PERSONA = "ACTION_SET_PERSONA"
 ACTION_SHOW_MEMORY = "ACTION_SHOW_MEMORY"
@@ -180,7 +180,6 @@ user_job_trackers: dict[int, "Job"] = {}
 user_last_update: dict[int, Update] = {}
 user_request_snapshots: dict[int, tuple[str, RouteIntent]] = {}
 feedback_store = FeedbackStore()
-source_exploration_store = SourceExplorationStore()
 
 
 @dataclass(frozen=True)
@@ -583,22 +582,6 @@ def get_feedback_keyboard(
     )
 
 
-def get_web_answer_keyboard(
-    context: ContextTypes.DEFAULT_TYPE, lang: str, exploration_token: str
-) -> InlineKeyboardMarkup:
-    translator = context.application.bot_data["translator"]
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    translator.get_string("explore_sources_button", lang),
-                    callback_data=f"{ACTION_EXPLORE_SOURCES}_{exploration_token}",
-                )
-            ]
-        ]
-    )
-
-
 def _short_model_name(name: str) -> str:
     """Compact model label for the footer: drop registry paths, cap length."""
 
@@ -979,31 +962,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _handle_feedback_callback(query, context, translator, lang, action)
         return
 
-    if action.startswith(f"{ACTION_EXPLORE_SOURCES}_"):
-        if not _has_full_access(context):
-            # An old button from before the access ran out: no web search now.
-            await query.answer(text=translator.get_string("access_locked", lang), show_alert=True)
-            return
-        token = action[len(f"{ACTION_EXPLORE_SOURCES}_") :]
-        exploration = source_exploration_store.pop(token, chat_id=chat_id)
-        if exploration is None:
-            await query.answer(text=translator.get_string("explore_sources_expired", lang))
-            return
-        await query.answer(text=translator.get_string("explore_sources_started", lang))
+    if action.startswith(LEGACY_EXPLORE_SOURCES):
+        await query.answer(text=translator.get_string("explore_sources_expired", lang))
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except BadRequest:
             pass
-        chat_locks = context.application.bot_data.setdefault("chat_locks", {})
-        chat_lock = chat_locks.setdefault(chat_id, asyncio.Lock())
-        async with chat_lock:
-            await grounded_web_reply_handler(
-                update,
-                context,
-                exploration.query,
-                language=exploration.language,
-                deep=True,
-            )
         return
 
     if action == ACTION_OPEN_SETTINGS:
@@ -1649,12 +1613,11 @@ async def grounded_web_reply_handler(
     query: str,
     *,
     language: str,
-    deep: bool = False,
 ) -> None:
     """Run the provider-neutral Web ON orchestration and render its citations."""
     reply_target = getattr(update, "effective_message", None) or update.message
     translator = context.application.bot_data["translator"]
-    gateway = context.application.bot_data.get("deep_search_gateway" if deep else "search_gateway")
+    gateway = context.application.bot_data.get("search_gateway")
     synthesizer = context.application.bot_data.get("grounded_synthesizer")
     provider = context.application.bot_data.get("inference_provider")
     llm_semaphore = context.application.bot_data["llm_semaphore"]
@@ -1670,7 +1633,6 @@ async def grounded_web_reply_handler(
     )
     try:
         started_at = time.perf_counter()
-        deep_deadline = asyncio.get_running_loop().time() + 30 if deep else None
         # Phase 1: show a "searching" draft while the gateway runs.
         _queue_latest_draft(
             draft_updates, translator.get_string("web_progress_searching", language)
@@ -1681,12 +1643,11 @@ async def grounded_web_reply_handler(
         async with llm_semaphore:
             planned_queries = await plan_search_queries(query, language, provider)
         search_requests = tuple(
-            SearchQuery(query=planned, language=language, limit=10 if deep else 5)
-            for planned in planned_queries
+            SearchQuery(query=planned, language=language, limit=5) for planned in planned_queries
         )
         bundle = await asyncio.wait_for(
             gateway.build_bundle(search_requests[0], search_requests[1:]),
-            timeout=30 if deep else 20,
+            timeout=20,
         )
         if not bundle.items:
             await reply_target.reply_text(translator.get_string("web_unavailable", language))
@@ -1702,33 +1663,26 @@ async def grounded_web_reply_handler(
             query,
             language,
             bundle,
-            detailed=deep,
             persona=_current_persona(context),
             history=_history_for(context, chat_id, reserve_chars=len(query)),
         )
-        remaining = (
-            max(0.1, deep_deadline - asyncio.get_running_loop().time())
-            if deep_deadline is not None
-            else None
-        )
-        async with asyncio.timeout(remaining):
-            async with llm_semaphore:
-                stream_chat = getattr(provider, "stream_chat", None)
-                if callable(stream_chat):
-                    result = None
-                    streamed_text = ""
-                    async for event in stream_chat(request):
-                        if event.delta:
-                            streamed_text += event.delta
-                            visible_preview = strip_think(streamed_text)
-                            if visible_preview:
-                                _queue_latest_draft(draft_updates, visible_preview)
-                        elif event.result is not None:
-                            result = event.result
-                    if result is None:
-                        raise RuntimeError("Synthesis stream ended without a final result")
-                else:
-                    result = await provider.chat(request)
+        async with llm_semaphore:
+            stream_chat = getattr(provider, "stream_chat", None)
+            if callable(stream_chat):
+                result = None
+                streamed_text = ""
+                async for event in stream_chat(request):
+                    if event.delta:
+                        streamed_text += event.delta
+                        visible_preview = strip_think(streamed_text)
+                        if visible_preview:
+                            _queue_latest_draft(draft_updates, visible_preview)
+                    elif event.result is not None:
+                        result = event.result
+                if result is None:
+                    raise RuntimeError("Synthesis stream ended without a final result")
+            else:
+                result = await provider.chat(request)
         answer_text = re.sub(r"<think>.*?</think>", "", result.text, flags=re.S | re.I).strip()
 
         if not answer_text:
@@ -1747,11 +1701,11 @@ async def grounded_web_reply_handler(
         badge = _reply_footer(
             context,
             language,
-            icon="🔎" if deep else "🌐",
+            icon="🌐",
             seconds=elapsed_s,
             model_name=result.model.name,
         )
-        top_citations = synthesizer.select_citations(bundle, 5 if deep else 3)
+        top_citations = synthesizer.select_citations(bundle, 3)
 
         # The chunk text is still untrusted web content, so sanitize the model
         # output (strip any links it echoed) before attaching the app-trusted
@@ -1771,20 +1725,7 @@ async def grounded_web_reply_handler(
             if top_citations
             else LinkPreviewOptions(is_disabled=True)
         )
-        reply_markup = None
-        if not deep:
-            exploration_token = uuid.uuid4().hex[:12]
-            source_exploration_store.put(
-                exploration_token,
-                SourceExploration(chat_id=chat_id, query=query, language=language),
-            )
-            reply_markup = get_web_answer_keyboard(context, language, exploration_token)
-        await send_rich(
-            update,
-            message,
-            link_preview_options=link_preview,
-            reply_markup=reply_markup,
-        )
+        await send_rich(update, message, link_preview_options=link_preview)
     except (ProviderError, ValueError) as exc:
         logger.warning("Grounded web reply failed type=%s", type(exc).__name__)
         await reply_target.reply_text(translator.get_string("web_unavailable", language))
@@ -1955,14 +1896,6 @@ async def agentic_web_reply_handler(
                     f"{index}. [{_display_host(source.url)}]({source.url})"
                     for index, source in enumerate(sources, start=1)
                 )
-            reply_markup = None
-            if answer.used_web:
-                exploration_token = uuid.uuid4().hex[:12]
-                source_exploration_store.put(
-                    exploration_token,
-                    SourceExploration(chat_id=chat_id, query=query, language=language),
-                )
-                reply_markup = get_web_answer_keyboard(context, language, exploration_token)
             await send_rich(
                 update,
                 message,
@@ -1971,7 +1904,6 @@ async def agentic_web_reply_handler(
                     if sources
                     else LinkPreviewOptions(is_disabled=True)
                 ),
-                reply_markup=reply_markup,
             )
     except TimeoutError:
         logger.warning("Agentic web reply exceeded its deadline")
@@ -3025,7 +2957,7 @@ async def main_async() -> None:
             )
             page_fetcher = PageFetcher(page_client)
         except ImportError:
-            logger.warning("Research extra unavailable; Web ON will use search snippets only")
+            logger.warning("aiohttp is not installed; Web ON will use search snippets only")
 
     # Bounded, coherent HTTP timeouts. read/write cover regular API calls and
     # sends (get_updates long-polling uses its own separate timeout); write is
@@ -3055,15 +2987,6 @@ async def main_async() -> None:
     application.bot_data["search_provider"] = search_provider
     application.bot_data["search_gateway"] = (
         SearchGateway(search_provider, page_loader=page_fetcher.load if page_fetcher else None)
-        if search_provider is not None
-        else None
-    )
-    application.bot_data["deep_search_gateway"] = (
-        SearchGateway(
-            search_provider,
-            token_budget=2800,
-            page_loader=page_fetcher.load if page_fetcher else None,
-        )
         if search_provider is not None
         else None
     )
