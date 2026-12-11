@@ -38,6 +38,7 @@ from brainy_core.inference import (
 )
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.search import SearchProvider, SearchQuery
+from brainy_core.tool_agent import AgentArtifacts, AgentTool, parse_arguments
 from brainy_core.web_safety import is_safe_public_http_url
 
 TOOL_WEB_SEARCH = "web_search"
@@ -116,6 +117,9 @@ class AgentAnswer:
     # Searches that failed outright (quota, provider down, timeout), as opposed
     # to searches that ran and found nothing.
     search_errors: int = 0
+    # Pictures and files the extra tools made; they travel to the chat as bytes.
+    images: tuple = ()
+    files: tuple = ()
 
     @property
     def used_web(self) -> bool:
@@ -235,6 +239,10 @@ class WebAgent:
         llm_gate: asyncio.Semaphore | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_text: Callable[[str], None] | None = None,
+        extra_tools: Sequence[AgentTool] = (),
+        extra_rules: Sequence[str] = (),
+        on_tool_output: Callable[[str], None] | None = None,
+        on_tool_progress: Callable[[], None] | None = None,
     ) -> AgentAnswer:
         """Answer ``query``, letting the model call tools within the budget.
 
@@ -249,8 +257,14 @@ class WebAgent:
         # links that came from web content.
         user_texts = [message.content for message in history if message.role == "user"]
         run = _Run(language, [*user_texts, query])
+        bag = AgentArtifacts()
+        extra = {tool.spec.name: tool for tool in extra_tools}
+        tools = (*WEB_TOOLS, *(tool.spec for tool in extra_tools))
+        system_prompt = self._system_prompt(language, persona)
+        if extra_rules:
+            system_prompt = f"{system_prompt} {' '.join(extra_rules)}"
         messages: list[ChatMessage] = [
-            ChatMessage(role="system", content=self._system_prompt(language, persona)),
+            ChatMessage(role="system", content=system_prompt),
             *history,
             ChatMessage(role="user", content=query),
         ]
@@ -259,30 +273,65 @@ class WebAgent:
                 messages=tuple(messages),
                 max_output_tokens=self._max_output_tokens,
                 temperature=0.3,
-                tools=WEB_TOOLS,
+                tools=tools,
             )
             result = await self._complete(request, llm_gate, on_text)
             if not result.tool_calls:
                 text = result.text.strip()
-                if not text:
+                if not text and not (bag.images or bag.files):
                     raise ProviderResponseError(result.model.provider)
-                return AgentAnswer(
-                    text=text,
-                    model=result.model,
-                    sources=run.sources(),
-                    searches=run.searches,
-                    pages_read=run.pages_read,
-                    steps=step,
-                    search_errors=run.search_errors,
-                )
+                return self._answer(text, result.model, run, step, bag)
             messages.append(
                 ChatMessage(role="assistant", content=result.text, tool_calls=result.tool_calls)
             )
             for call in result.tool_calls:
-                output = await self._run_tool(call, run, on_progress)
+                if call.name in extra:
+                    output = await self._run_extra_tool(
+                        extra[call.name], call, bag, on_tool_progress
+                    )
+                else:
+                    output = await self._run_tool(call, run, on_progress)
+                    if on_tool_output is not None and not output.startswith("error:"):
+                        on_tool_output(output)
                 messages.append(ChatMessage(role="tool", content=output, tool_call_id=call.id))
+        if bag.images or bag.files:
+            # The picture or file exists and cost quota: hand it over even though
+            # the model never wrote the closing sentence.
+            return self._answer("", self._provider.model, run, self._max_steps, bag)
         # The model kept asking for tools on every step and never answered.
         raise ProviderResponseError(self._provider.model.provider)
+
+    @staticmethod
+    def _answer(text: str, model, run: _Run, steps: int, bag: AgentArtifacts) -> AgentAnswer:
+        return AgentAnswer(
+            text=text,
+            model=model,
+            sources=run.sources(),
+            searches=run.searches,
+            pages_read=run.pages_read,
+            steps=steps,
+            search_errors=run.search_errors,
+            images=tuple(bag.images),
+            files=tuple(bag.files),
+        )
+
+    @staticmethod
+    async def _run_extra_tool(
+        tool: AgentTool,
+        call: ToolCall,
+        bag: AgentArtifacts,
+        on_progress: Callable[[], None] | None,
+    ) -> str:
+        arguments, error = parse_arguments(call, ())
+        if error:
+            return error
+        try:
+            return await tool.handler(arguments, bag, on_progress)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A handler bug costs the tool, never the whole answer.
+            return "error: the tool failed."
 
     def _system_prompt(self, language: str, persona: str) -> str:
         today = self._clock().date().isoformat()
@@ -341,7 +390,7 @@ class WebAgent:
             return await self._search(arguments, run, on_progress)
         if call.name == TOOL_READ_PAGE:
             return await self._read_page(arguments, run, on_progress)
-        return "error: unknown tool. Available tools: web_search, read_page."
+        return "error: unknown tool."
 
     async def _search(
         self, arguments: dict, run: _Run, on_progress: Callable[[str], None] | None

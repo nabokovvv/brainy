@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import html
 import io
+import threading
 import json as json_module
 import re
 import unicodedata
@@ -1012,6 +1013,8 @@ _PDF_MONO_FAMILIES = (
 )
 
 _font_cache: dict[str, Any] = {}
+# Files are built in worker threads; one registration at a time.
+_font_lock = threading.Lock()
 
 
 def _register_family(
@@ -1049,6 +1052,11 @@ def _register_family(
 
 
 def _load_body_font(text: str) -> tuple[str, set[int], bool]:
+    with _font_lock:
+        return _load_body_font_locked(text)
+
+
+def _load_body_font_locked(text: str) -> tuple[str, set[int], bool]:
     """Pick the body face: a family with a real bold when it covers the text.
 
     Emoji are removed before coverage is measured: no system font has them, so
@@ -1082,6 +1090,11 @@ def _load_body_font(text: str) -> tuple[str, set[int], bool]:
 
 
 def _load_mono_font() -> tuple[str, bool]:
+    with _font_lock:
+        return _load_mono_font_locked()
+
+
+def _load_mono_font_locked() -> tuple[str, bool]:
     if "mono" in _font_cache:
         cached = _font_cache["mono"]
         return str(cached["name"]), bool(cached["bold"])

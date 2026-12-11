@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import types
+import dataclasses
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -755,6 +756,64 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         history = bot.get_history(4242, 1000)
         self.assertEqual([m.role for m in history], ["user", "assistant"])
         self.assertEqual(history[0].content, "latest rust?")
+
+    async def test_a_file_asked_for_with_web_on_is_written_from_the_search(self) -> None:
+        from brainy_core.web_agent import WebSource
+
+        provider = _FileProvider(content="| Город | Люди |\n|---|---|\n| Москва | 13 010 112 |\n")
+
+        class _SearchThenFileAgent:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            async def run(self, query, language, **kwargs):
+                self.calls.append(kwargs)
+                kwargs["on_tool_output"]("[1] Население Москвы 13 010 112 человек")
+                tool = next(t for t in kwargs["extra_tools"] if t.spec.name == "send_file")
+                from brainy_core.tool_agent import AgentArtifacts
+
+                bag = AgentArtifacts()
+                await tool.handler({"filename": "cities.xlsx", "brief": "таблица"}, bag, None)
+                answer = _agent_answer(
+                    "Готово.",
+                    sources=(WebSource("https://stat.example/msk", "Росстат", True),),
+                    searches=1,
+                )
+                return dataclasses.replace(answer, files=tuple(bag.files))
+
+        agent = _SearchThenFileAgent()
+        message = _ImageMessage()
+        self.update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=4242),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            effective_message=message,
+            message=message,
+        )
+        context = self._context(agent, inference_provider=provider, file_output_enabled=True)
+
+        await self._run(context, "найди население Москвы и сделай xlsx")
+
+        self.assertEqual(len(message.documents), 1)
+        self.assertEqual(message.documents[0][1]["caption"].split(" ·")[0], "📄 cities.xlsx")
+        writer_request = provider.requests[-1]
+        self.assertIn("13 010 112", writer_request.messages[-1].content)
+        self.assertTrue(any("send_file" in rule for rule in agent.calls[0]["extra_rules"]))
+        text, _ = self.sent[0]
+        self.assertIn("📄", text)
+
+    async def test_free_mode_web_agent_gets_no_picture_or_file_tools(self) -> None:
+        agent = _FakeAgent(_agent_answer("Hello!"))
+        context = self._context(
+            agent,
+            inference_provider=_FileProvider(),
+            access_store=object(),
+            file_output_enabled=True,
+        )
+        context.chat_data["paid_until"] = 0.0
+
+        await self._run(context)
+
+        self.assertEqual(list(agent.calls[0]["extra_tools"]), [])
 
     async def test_direct_answer_has_no_sources_or_explore_button(self) -> None:
         agent = _FakeAgent(_agent_answer("Hello!"))
@@ -2407,6 +2466,16 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(context.chat_data["web_enabled"])
         self.assertEqual(context.bot.sent[-1][1]["text"], "access_locked:ru")
+
+    async def test_an_old_web_button_in_free_mode_leaves_web_off(self) -> None:
+        context = self._context(chat_data={"language": "ru", "web_enabled": False})
+        query = _CallbackQuery("deep_research")
+        update = SimpleNamespace(
+            callback_query=query, effective_chat=SimpleNamespace(id=self.CHAT_ID)
+        )
+        await bot.button(update, context)
+
+        self.assertFalse(context.chat_data["web_enabled"])
 
     async def test_free_mode_cannot_pick_a_long_memory(self) -> None:
         context = self._context(chat_data={"language": "ru", "memory_budget": 10_000})

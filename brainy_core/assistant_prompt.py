@@ -19,6 +19,30 @@ from __future__ import annotations
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 
 
+def tool_rules(*, can_draw: bool, can_send_file: bool) -> list[str]:
+    """When to call generate_image / send_file, and what to say afterwards."""
+
+    rules: list[str] = []
+    if can_draw:
+        rules.append(
+            "Call generate_image only when the user asks you to draw, paint or generate a "
+            "picture; describe the picture fully in English: subject, style, colours, light."
+        )
+    if can_send_file:
+        rules.append(
+            "Call send_file only when the user asks for a file, asks to save or export an "
+            "answer as a file, or asks for a changed version of a file they sent. Name the "
+            "file with a real extension and say in one or two sentences what it must contain."
+        )
+    if rules:
+        rules.append(
+            "After generate_image or send_file succeeds, reply with one short sentence: do not "
+            "describe the picture, do not repeat the prompt, and never paste the content of a "
+            "file into the chat."
+        )
+    return rules
+
+
 def build_system_prompt(
     language: str,
     persona: str = DEFAULT_PERSONA,
@@ -44,20 +68,9 @@ def build_system_prompt(
             "document."
         )
 
-    rules: list[str] = []
-    if can_draw:
-        rules.append(
-            "Call generate_image only when the user asks you to draw, paint or generate a "
-            "picture; describe the picture fully in English: subject, style, colours, light."
-        )
-    if can_send_file:
-        rules.append(
-            "Call send_file only when the user asks for a file, asks to save or export an "
-            "answer as a file, or asks for a changed version of a file they sent. Name the "
-            "file with a real extension and say in one or two sentences what it must contain."
-        )
+    rules = tool_rules(can_draw=can_draw, can_send_file=can_send_file)
     if rules:
-        parts.extend(rules)
+        parts.extend(rules[:-1])
         parts.append(
             "Answer every other request directly, without a tool - the chat itself is the "
             "right place for an answer. After a tool succeeds, reply with one short sentence: "
@@ -76,4 +89,4 @@ def build_system_prompt(
     return with_persona(" ".join(parts), persona)
 
 
-__all__ = ["build_system_prompt"]
+__all__ = ["build_system_prompt", "tool_rules"]

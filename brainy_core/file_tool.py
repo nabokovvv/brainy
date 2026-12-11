@@ -234,19 +234,23 @@ def make_write_file(
     writer: FileWriter,
     *,
     query: str,
-    material: str,
+    material: str | Callable[[], str],
     language: str,
     on_text: Callable[[str], None] | None = None,
     export: Callable[[object, object], FilePayload] = export_file,
 ) -> Callable[[str, str], Awaitable[FilePayload]]:
-    """Bind one message's context to the ``(filename, brief) -> bytes`` step."""
+    """Bind one message's context to the ``(filename, brief) -> bytes`` step.
+
+    ``material`` may be a callable: with web search on, what the search found is
+    only known when the model asks for the file, after it has searched.
+    """
 
     async def write_content(filename: str, brief: str) -> FilePayload:
         result = await writer.write(
             filename,
             brief,
             query=query,
-            material=material,
+            material=material() if callable(material) else material,
             language=language,
             on_text=on_text,
         )

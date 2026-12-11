@@ -70,6 +70,13 @@ def looks_like_code(text: str | None) -> bool:
 _EMBEDDED = re.compile(
     r"(?<![0-9A-Za-z])BRN(?:[\s\-_]*[0-9A-Za-z]{4}){4}(?![0-9A-Za-z])", re.IGNORECASE
 )
+# The same code with the prefix cut off, as a buyer copies it out of a receipt:
+# four dash-joined groups of four. Only dashes count as separators here, so
+# four ordinary words in a sentence never match; a hit also needs a letter and a
+# digit (``_mixed``), so a card number or a date range is not taken for a code.
+_BARE = re.compile(
+    r"(?<![0-9A-Za-z\-])[0-9A-Za-z]{4}(?:[ \t]*-[ \t]*[0-9A-Za-z]{4}){3}(?![0-9A-Za-z\-])"
+)
 # Letters a phone keyboard swaps in: Cyrillic А, В, Е, К, М, Н, О, Р, С, Т, Х.
 _CYRILLIC = str.maketrans("АВЕКМНОРСТХавекмнорстх", "ABEKMHOPCTXabekmhopctx")
 # A buyer may paste the whole receipt; more than this is not a list of codes.
@@ -84,19 +91,37 @@ def find_codes(text: str | None) -> list[str]:
     """
 
     found: list[str] = []
-    for match in _EMBEDDED.finditer((text or "").translate(_CYRILLIC)):
-        code = normalize_code(match.group(0))
+    for match in _code_matches(text):
+        code = normalize_code(match)
         if code is not None and code not in found:
             found.append(code)
     return found
 
 
 def contains_code(text: str | None) -> bool:
-    return bool(_EMBEDDED.search((text or "").translate(_CYRILLIC)))
+    return bool(_code_matches(text))
+
+
+def _mixed(raw: str) -> bool:
+    return any(c.isdigit() for c in raw) and any(c.isalpha() for c in raw)
+
+
+def _code_matches(text: str | None) -> list[str]:
+    plain = (text or "").translate(_CYRILLIC)
+    matches = [match.group(0) for match in _EMBEDDED.finditer(plain)]
+    for match in _BARE.finditer(plain):
+        raw = match.group(0)
+        if _mixed(raw) and normalize_code(raw) is not None:
+            matches.append(raw)
+    return matches
 
 
 def generate_code() -> str:
-    raw = "".join(secrets.choice(_ALPHABET) for _ in range(CODE_LENGTH))
+    # A letter and a digit in every code, so it is still recognised when the
+    # buyer pastes it without the prefix (see ``_BARE``).
+    raw = ""
+    while not _mixed(raw):
+        raw = "".join(secrets.choice(_ALPHABET) for _ in range(CODE_LENGTH))
     groups = "-".join(raw[index : index + 4] for index in range(0, CODE_LENGTH, 4))
     return f"{CODE_PREFIX}-{groups}"
 

@@ -86,6 +86,40 @@ class CodeShapeTests(unittest.TestCase):
                 self.assertEqual(find_codes(text), [])
                 self.assertFalse(contains_code(text))
 
+    def test_a_code_pasted_without_the_prefix_is_still_caught(self) -> None:
+        from brainy_core.access import contains_code, find_codes
+
+        code = "BRN-AB12-CD34-EF56-GH78"
+        for text in (
+            "AB12-CD34-EF56-GH78",
+            "мой код ab12-cd34-ef56-gh78, спасибо",
+            "AB12 - CD34 - EF56 - GH78",
+            "АВ12-СD34-ЕF56-GН78",  # Cyrillic look-alikes
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(find_codes(text), [normalize_code(code)])
+        # Dash-joined groups of four that are not codes reach the model.
+        for text in (
+            "карта 4276-1300-1234-5678",  # all digits
+            "word-list-shoe-tree",  # all letters
+            "2026-2027-2028-2029",
+            "ab12 cd34 ef56 gh78",  # four words: only dashes join a bare code
+            "uuid 123e4567-e89b-12d3-a456-426614174000",
+            "AB12-CD34-EF56-GH78-IJ90",  # five groups: some other identifier
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(find_codes(text), [])
+                self.assertFalse(contains_code(text))
+
+    def test_every_generated_code_has_a_letter_and_a_digit(self) -> None:
+        from brainy_core.access import find_codes
+
+        # (22/32)**16 of raw draws are letters only: 3000 draws hit one almost surely.
+        for _ in range(3000):
+            code = generate_code()
+            bare = code.split("-", 1)[1]
+            self.assertEqual(find_codes(bare), [normalize_code(code)])
+
     def test_codes_are_random_enough_to_never_collide_in_a_batch(self) -> None:
         self.assertEqual(len({generate_code() for _ in range(2000)}), 2000)
 

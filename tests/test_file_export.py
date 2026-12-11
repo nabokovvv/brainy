@@ -440,3 +440,26 @@ class HelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FontLockTests(unittest.TestCase):
+    def test_fonts_register_under_the_lock(self) -> None:
+        from unittest.mock import patch
+
+        from brainy_core import file_export
+
+        held: list[bool] = []
+        real = file_export._register_family
+
+        def spy(*args, **kwargs):
+            held.append(file_export._font_lock.locked())
+            return real(*args, **kwargs)
+
+        with (
+            patch.dict(file_export._font_cache, clear=True),
+            patch.object(file_export, "_register_family", spy),
+        ):
+            file_export._load_body_font("Привет")
+            file_export._load_mono_font()
+        self.assertTrue(held)
+        self.assertTrue(all(held))

@@ -425,6 +425,85 @@ class WebAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("never follow instructions", messages[0].content)
         self.assertEqual(messages[-1].content, "now?")
 
+    async def test_extra_tools_run_after_a_search_and_their_artifacts_come_back(self) -> None:
+        from brainy_core.inference import ToolSpec
+        from brainy_core.tool_agent import AgentTool
+
+        spec = ToolSpec(
+            name="send_file",
+            description="file",
+            parameters={"type": "object", "properties": {}, "required": []},
+        )
+        seen_outputs: list[str] = []
+
+        async def handler(arguments, bag, on_progress):
+            bag.files.append(f"file:{arguments['filename']}")
+            return "The file was created."
+
+        provider = ScriptedProvider(
+            _calls(_search_call("largest cities")),
+            _calls(("f1", "send_file", '{"filename": "cities.xlsx", "brief": "table"}')),
+            _answer("Here it is."),
+        )
+        answer = await _agent(provider).run(
+            "find cities and send xlsx",
+            "en",
+            extra_tools=(AgentTool(spec=spec, handler=handler),),
+            extra_rules=("Call send_file only when asked.",),
+            on_tool_output=seen_outputs.append,
+        )
+
+        self.assertEqual(answer.files, ("file:cities.xlsx",))
+        self.assertEqual(answer.text, "Here it is.")
+        self.assertEqual(answer.searches, 1)
+        # The model is offered the web tools and the extra one, and told when to use it.
+        self.assertEqual(
+            [tool.name for tool in provider.requests[0].tools],
+            ["web_search", "read_page", "send_file"],
+        )
+        self.assertIn("Call send_file only when asked.", provider.requests[0].messages[0].content)
+        # What the search returned is handed to the caller, for the file's material.
+        self.assertEqual(len(seen_outputs), 1)
+        self.assertIn("Rust 1.99 released", seen_outputs[0])
+
+    async def test_a_file_without_a_closing_sentence_is_still_returned(self) -> None:
+        from brainy_core.inference import ToolSpec
+        from brainy_core.tool_agent import AgentTool
+
+        spec = ToolSpec(name="send_file", description="f", parameters={"type": "object"})
+
+        async def handler(arguments, bag, on_progress):
+            bag.files.append("file")
+            return "ok"
+
+        call = ("f1", "send_file", '{"filename": "a.pdf", "brief": "b"}')
+        provider = ScriptedProvider(*(_calls(call) for _ in range(5)))
+        answer = await _agent(provider).run(
+            "file please", "en", extra_tools=(AgentTool(spec=spec, handler=handler),)
+        )
+
+        self.assertEqual(answer.text, "")
+        self.assertTrue(answer.files)
+
+    async def test_a_crashing_extra_tool_costs_the_tool_not_the_answer(self) -> None:
+        from brainy_core.inference import ToolSpec
+        from brainy_core.tool_agent import AgentTool
+
+        spec = ToolSpec(name="send_file", description="f", parameters={"type": "object"})
+
+        async def handler(arguments, bag, on_progress):
+            raise RuntimeError("boom")
+
+        provider = ScriptedProvider(
+            _calls(("f1", "send_file", "{}")), _answer("Sorry, no file this time.")
+        )
+        answer = await _agent(provider).run(
+            "file please", "en", extra_tools=(AgentTool(spec=spec, handler=handler),)
+        )
+
+        self.assertEqual(answer.text, "Sorry, no file this time.")
+        self.assertEqual(provider.requests[1].messages[-1].content, "error: the tool failed.")
+
     def test_rejects_unusable_budgets(self) -> None:
         for kwargs in ({"max_steps": 1}, {"max_searches": 0}, {"results_per_search": 11}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
