@@ -1402,10 +1402,6 @@ def _document_error_text(translator, lang: str, reason: str) -> str:
     return f"{text}\n{supported_hint()}" if reason == REASON_UNSUPPORTED else text
 
 
-# How much of a sent file the chat memory keeps, at most half the memory budget.
-_FILE_MEMORY_CHARS = 30_000
-
-
 def _assistant_turn(context: ContextTypes.DEFAULT_TYPE, text: str, files) -> str:
     """What the memory keeps of a reply: the sentence plus the files' own text.
 
@@ -1414,7 +1410,8 @@ def _assistant_turn(context: ContextTypes.DEFAULT_TYPE, text: str, files) -> str
     "continue" wrote a new, shorter page instead of the same one.
     """
 
-    limit = min(_FILE_MEMORY_CHARS, _current_memory_budget(context) // 2)
+    # Half the chat's memory setting: ~75k characters at 150k, ~5k at 10k.
+    limit = _current_memory_budget(context) // 2
     parts = [text]
     for payload in files:
         source = (payload.source or "").strip()

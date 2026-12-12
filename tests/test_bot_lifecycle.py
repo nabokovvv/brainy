@@ -990,6 +990,10 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(kept.startswith("Done."))
         self.assertIn("[… file truncated in memory]", kept)
         self.assertLess(len(kept), 5_200)
+        with patch.object(bot, "_current_memory_budget", lambda _context: 150_000):
+            big = bot._assistant_turn(None, "Done.", (payload,))
+        self.assertNotIn("[… file truncated in memory]", big)
+        self.assertGreater(len(big), 24_000)
         with patch.object(bot, "_current_memory_budget", lambda _context: 0):
             self.assertEqual(bot._assistant_turn(None, "Done.", (payload,)), "Done.")
 

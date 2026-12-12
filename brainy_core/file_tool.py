@@ -99,7 +99,7 @@ _RESULT_BAD_NAME = "error: 'filename' and 'brief' must be non-empty text."
 
 MAX_FILES_PER_REPLY = 1
 MAX_BRIEF_CHARS = 1_200
-MAX_MATERIAL_CHARS = 30_000
+MAX_MATERIAL_CHARS = 80_000
 WRITER_DEADLINE_SECONDS = 90.0
 _FENCE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\s*\n(.*?)\n?```\s*$", re.S)
 
