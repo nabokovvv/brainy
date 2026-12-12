@@ -132,8 +132,16 @@ def extract_document(
         raise ValueError("max_chars must be positive")
     guard = _Deadline(deadline)
     name = _clean_name(filename)
-    kind, text, notes = _extract(data, name, guard)
-    text = _flatten(text)
+    try:
+        kind, text, notes = _extract(data, name, guard)
+    except DocumentError as exc:
+        # A scan has no text layer: the system OCR reads its pages instead.
+        if exc.args[0] != REASON_NEEDS_OCR or not data.startswith(_PDF_MAGIC):
+            raise
+        kind, text, notes = _ocr_pdf(data, guard)
+    # Blank lines stay: they are the paragraph breaks of a Markdown or text file,
+    # and a translation made without them came back as one block of lines.
+    text = _flatten(text, paragraphs=True)
     if len(text) > max_chars:
         notes = (*notes, f"truncated to {max_chars} of {len(text)} characters")
         text = text[:max_chars].rstrip()
@@ -159,6 +167,11 @@ class _Deadline:
     def check(self) -> None:
         if self._at is not None and time.monotonic() > self._at:
             raise DocumentError(REASON_UNREADABLE)
+
+    def remaining(self, cap: float) -> float:
+        if self._at is None:
+            return cap
+        return max(0.0, min(cap, self._at - time.monotonic()))
 
 
 def _extract(data: bytes, name: str, guard: _Deadline) -> tuple[str, str, tuple[str, ...]]:
@@ -396,6 +409,30 @@ def _path_is_executable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
+def _ocr_pdf(data: bytes, guard: _Deadline) -> tuple[str, str, tuple[str, ...]]:
+    """A PDF of page pictures: the pages are read by the system OCR (macOS Vision)."""
+
+    from brainy_core import ocr
+
+    timeout = guard.remaining(ocr.OCR_SECONDS)
+    if timeout < 1:
+        raise DocumentError(REASON_NEEDS_OCR)
+    try:
+        pages, total = ocr.ocr_pdf(data, timeout=timeout)
+    except ocr.OcrUnavailable:
+        raise DocumentError(REASON_NEEDS_OCR) from None
+    text = "\n\n".join(page.strip() for page in pages if page.strip())
+    if not text:
+        raise DocumentError(REASON_NEEDS_OCR)
+    notes = [
+        f"{len(pages)} page" if len(pages) == 1 else f"{len(pages)} pages",
+        "scanned: text recognised by OCR, may contain recognition errors",
+    ]
+    if total > len(pages):
+        notes.append(f"OCR read {len(pages)} of {total} pages")
+    return "PDF", text, tuple(notes)
+
+
 def _delimited(data: bytes, guard: _Deadline) -> tuple[str, str, tuple[str, ...]]:
     text = _decode_text(data)
     lines = [line for line in text.splitlines() if line.strip()]
@@ -403,7 +440,7 @@ def _delimited(data: bytes, guard: _Deadline) -> tuple[str, str, tuple[str, ...]
     if delimiter is None:
         # Prose: keep the text as written. Parsing it as CSV would turn every
         # comma into a column break.
-        return "TXT", _flatten(text), ()
+        return "TXT", _flatten(text, paragraphs=True), ()
     rows: list[str] = []
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
     try:
@@ -479,10 +516,18 @@ def _clean_name(filename: str | None) -> str:
     return name[:120] or "document"
 
 
-def _flatten(text: str) -> str:
+def _flatten(text: str, *, paragraphs: bool = False) -> str:
+    """Collapse runs of spaces; with ``paragraphs`` one blank line between blocks stays."""
+
     text = _CONTROL_CHARS.sub(" ", text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
-    return "\n".join(line for line in lines if line).strip()
+    if not paragraphs:
+        return "\n".join(line for line in lines if line).strip()
+    kept: list[str] = []
+    for line in lines:
+        if line or (kept and kept[-1]):
+            kept.append(line)
+    return "\n".join(kept).strip()
 
 
 __all__ = [

@@ -5,7 +5,7 @@ from the fourth page it read, while the three links under it pointed at news
 sites (two of them on one host). Here sources are ordered by how much of the
 answer the text the model saw from them holds - its figures first, then its
 words - and when the answer has a specific figure (three digits or more, such as
-"89,87"), only the sources holding one of its figures stay. Dates do not count:
+"89,87"), only the sources holding that figure stay. Dates do not count:
 "на 11.12.2026" is on every page about today's rate and says when, not what. A
 two-digit number ("31 декабря", "$20") is too common to drop a source on.
 """
@@ -82,8 +82,8 @@ def rank_sources(
     """Indexes into ``candidates`` (url, text seen from it) to show, best first.
 
     Score: the digits of the answer's figures a candidate holds, then the words
-    it shares with the answer. A specific figure (three or more digits) found in
-    some candidate drops the candidates holding none of the answer's figures.
+    it shares with the answer. When some candidate holds a specific figure of the
+    answer (three or more digits), only candidates holding one stay.
     Words only order: a filter on words would drop a page the answer paraphrased
     in another language. One index per site; ties keep the given order.
     """
@@ -99,8 +99,11 @@ def rank_sources(
         shared_words.append(len(answer_words & stems(text)))
     support = [sum(_digits(figure) for figure in found) for found in held]
     order = list(range(len(candidates)))
-    if any(_digits(figure) >= 3 for found in held for figure in found):
-        order = [index for index in order if held[index]]
+    # A specific figure (three or more digits) decides: "11" of "11 декабря" on a
+    # news page is no sign that the page gave the rate.
+    specific = [{figure for figure in found if _digits(figure) >= 3} for found in held]
+    if any(specific):
+        order = [index for index in order if specific[index]]
     order.sort(key=lambda index: (-support[index], -shared_words[index]))
     picked: list[int] = []
     sites: set[str] = set()

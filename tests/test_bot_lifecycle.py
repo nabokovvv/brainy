@@ -657,13 +657,106 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await bot.handle_voice_message(update, context)
 
             self.assertEqual(telegram_bot.sent[1][0], (chat_id, "voice text"))
-            self.assertEqual(bot.user_message_buffers[chat_id], ["voice text"])
+            # The user sees the raw transcript; the model gets it marked as a voice.
+            self.assertEqual(bot.user_message_buffers[chat_id], [bot._voice_turn("voice text")])
+            self.assertTrue(bot.user_message_buffers[chat_id][0].endswith("\nvoice text"))
             self.assertEqual(len(job_queue.calls), 1)
         finally:
             bot.user_message_buffers.pop(chat_id, None)
             bot.user_last_update.pop(chat_id, None)
             bot.user_job_trackers.pop(chat_id, None)
             bot.user_request_snapshots.pop(chat_id, None)
+
+    async def test_a_text_sent_with_a_voice_waits_for_the_transcript(self) -> None:
+        # Live: "send this voice as text" arrived before the voice was transcribed,
+        # was answered alone, and the model said it cannot hear voice messages.
+        chat_id = 14
+        job_queue = _JobQueue()
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            job_queue=job_queue,
+            job=SimpleNamespace(chat_id=chat_id),
+            application=SimpleNamespace(bot_data={"translator": _Translator()}),
+        )
+        bot.user_message_buffers[chat_id] = ["пришли текстом"]
+        bot.user_last_update[chat_id] = SimpleNamespace()
+        bot._voice_in_progress[chat_id] = 1
+        try:
+            await bot.process_buffered_messages(context)
+
+            self.assertEqual(bot.user_message_buffers[chat_id], ["пришли текстом"])
+            self.assertIn(chat_id, bot.user_last_update)
+        finally:
+            bot._voice_in_progress.pop(chat_id, None)
+            bot.user_message_buffers.pop(chat_id, None)
+            bot.user_last_update.pop(chat_id, None)
+            bot.user_job_trackers.pop(chat_id, None)
+
+    async def test_the_voice_and_the_waiting_text_go_out_as_one_turn(self) -> None:
+        chat_id = 15
+        job_queue = _JobQueue()
+        message = _Message(_Voice())
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=message)
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            job_queue=job_queue,
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "whisper_transcriber": _SuccessfulTranscriber(),
+                }
+            ),
+        )
+        bot.user_message_buffers[chat_id] = ["пришли текстом"]
+        try:
+            await bot.handle_voice_message(update, context)
+
+            self.assertEqual(
+                bot.user_message_buffers[chat_id],
+                ["пришли текстом", bot._voice_turn("voice text")],
+            )
+            self.assertEqual(len(job_queue.calls), 1)
+            self.assertNotIn(chat_id, bot._voice_in_progress)
+        finally:
+            bot.user_message_buffers.pop(chat_id, None)
+            bot.user_last_update.pop(chat_id, None)
+            bot.user_job_trackers.pop(chat_id, None)
+            bot.user_request_snapshots.pop(chat_id, None)
+
+    async def test_a_failed_voice_still_answers_the_text_that_waited(self) -> None:
+        chat_id = 16
+        job_queue = _JobQueue()
+        message = _Message(_Voice())
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=message)
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            job_queue=job_queue,
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "whisper_transcriber": _FailingTranscriber(),
+                }
+            ),
+        )
+        bot.user_message_buffers[chat_id] = ["пришли текстом"]
+        try:
+            await bot.handle_voice_message(update, context)
+
+            self.assertEqual(message.replies, ["error_generic:ru"])
+            self.assertEqual(len(job_queue.calls), 1)
+            self.assertNotIn(chat_id, bot._voice_in_progress)
+        finally:
+            bot.user_message_buffers.pop(chat_id, None)
+            bot.user_job_trackers.pop(chat_id, None)
+
+    def test_the_voice_note_asks_for_a_light_cleanup_and_nothing_invented(self) -> None:
+        note = bot.VOICE_TURN_NOTE
+        self.assertIn("transcribed it automatically", note)
+        self.assertIn("lightly corrected", note)
+        self.assertIn("add nothing and drop nothing", note)
 
     async def test_voice_keeps_route_and_language_from_before_transcription(self) -> None:
         chat_id = 13
@@ -1389,6 +1482,45 @@ class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(final), 1)
         self.assertIn("Готово.", final[0])
         self.assertIn("🎨", final[0])
+
+    async def test_a_picture_without_a_sentence_still_closes_the_turn(self) -> None:
+        # Live: gemma4:e2b drew and then wrote nothing. The picture must arrive and
+        # the turn must be recorded, not end with an open draft and no footer.
+        provider = _DrawProvider()
+        provider.chat = _silent_after_tool(provider.chat)  # type: ignore[assignment]
+        generator = _ImageGeneratorStub()
+        message = _ImageMessage()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=43),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": bot.ImageToolBudget(
+                        generator, DailyAttemptLimiter(5), asyncio.Semaphore(1)
+                    ),
+                }
+            ),
+        )
+        final: list[str] = []
+
+        async def capture_final(update_arg, text: str, **kwargs: object) -> None:
+            final.append(text)
+
+        with patch.object(bot, "send_rich", capture_final):
+            await bot.fast_reply_handler(update, context, "нарисуй лису")
+
+        self.assertEqual(len(message.photos), 1)
+        self.assertEqual(len(final), 1)
+        self.assertTrue(final[0].startswith("🎨"))
 
     async def test_without_a_budget_the_model_is_never_offered_the_tool(self) -> None:
         provider = _DrawProvider()

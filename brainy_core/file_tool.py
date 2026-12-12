@@ -111,7 +111,12 @@ _FORMAT_HINTS = {
     "csv": "Write comma-separated rows only: a header row, then data rows. No prose, no code fences.",
     "tsv": "Write tab-separated rows only: a header row, then data rows. No prose, no code fences.",
     "json": "Write valid JSON only, with no Markdown and no code fences.",
-    "html": "Write Markdown; it is rendered into a complete HTML page.",
+    "html": (
+        "For a web page, game, animation or anything interactive, write one complete "
+        "self-contained HTML document that starts with <!DOCTYPE html>, with its CSS and "
+        "JavaScript inline. For a plain document, write Markdown; it is rendered into an "
+        "HTML page."
+    ),
     "docx": "Write Markdown; it is converted into a Word document with headings, lists and tables.",
     "xlsx": "Write one or more Markdown tables; each becomes rows and columns in a spreadsheet.",
     "pdf": "Write Markdown; it is typeset into a PDF with headings, lists, tables and code.",

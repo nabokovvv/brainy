@@ -26,6 +26,8 @@ dependencies = [
     "python-telegram-bot[job-queue]>=22.8,<23",
     "telegramify-markdown>=1.2,<2",
     "torch>=2.3,<3",
+    "pyobjc-framework-vision>=11 ; sys_platform == 'darwin'",
+    "pyobjc-framework-quartz>=11 ; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]

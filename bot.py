@@ -70,7 +70,6 @@ from brainy_core.memory import (
 from brainy_core.feedback import FeedbackEntry, FeedbackStore
 from brainy_core.providers import (
     DailyRequestBudget,
-    FallbackInferenceProvider,
     OllamaProvider,
     OpenAICompatibleRemoteProvider,
 )
@@ -1212,6 +1211,43 @@ async def _publish_draft_updates(
         next_update_at = loop.time() + _DRAFT_UPDATE_INTERVAL_SECONDS
 
 
+# Chats with a voice message still being transcribed. A text sent together with
+# a voice ("send this voice as text") waits for the transcript; answered alone it
+# reached the model before the voice existed, and the model said it cannot hear.
+_voice_in_progress: dict[int, int] = {}
+
+VOICE_TURN_NOTE = (
+    "[Voice message. The app transcribed it automatically and the user already sees this raw "
+    "transcript. If the user asks for it as text, return the transcript with spelling, "
+    "punctuation and grammar lightly corrected: keep the words, their order and the meaning, "
+    "add nothing and drop nothing.]"
+)
+
+
+def _voice_turn(transcript: str) -> str:
+    return f"{VOICE_TURN_NOTE}\n{transcript}"
+
+
+def _schedule_buffered(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    """(Re)start the short debounce after which the chat's buffered messages are answered."""
+
+    if chat_id in user_job_trackers:
+        user_job_trackers[chat_id].schedule_removal()
+    user_job_trackers[chat_id] = context.job_queue.run_once(
+        process_buffered_messages,
+        when=0.8,
+        chat_id=chat_id,
+        name=f"process-msg-{chat_id}",
+    )
+
+
+def _resume_held_text(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    """A voice gave no transcript: answer the text that waited for it."""
+
+    if user_message_buffers.get(chat_id) and not _voice_in_progress.get(chat_id):
+        _schedule_buffered(context, chat_id)
+
+
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     await _ensure_settings_loaded(context, chat_id)
@@ -1223,60 +1259,67 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
     route_intent = _current_route_intent(context)
     translator = context.application.bot_data["translator"]
 
-    # Send an animated hourglass emoji as a status indicator
-    status_message = await context.bot.send_message(chat_id, "⏳")
-
+    transcribed_text = ""
+    failed = False
+    status_message = None
+    # Marked before the first await: a text sent together with the voice must
+    # already see it, or it is answered alone while the hourglass is being sent.
+    _voice_in_progress[chat_id] = _voice_in_progress.get(chat_id, 0) + 1
     try:
-        voice = update.message.voice
-        with tempfile.NamedTemporaryFile(suffix=".oga") as temp_audio_file:
-            voice_file = await voice.get_file()
-            await voice_file.download_to_drive(temp_audio_file.name)
-
-            whisper_transcriber = context.application.bot_data["whisper_transcriber"]
-            transcribed_text = await whisper_transcriber.transcribe(
-                temp_audio_file.name,
-                language=lang,
-            )
-    except Exception as exc:
-        logger.warning("Voice transcription failed type=%s", type(exc).__name__)
-        await update.message.reply_text(translator.get_string("error_generic", lang))
-        return
-    finally:
         try:
-            await context.bot.delete_message(chat_id, status_message.message_id)
+            # An animated hourglass emoji as a status indicator
+            status_message = await context.bot.send_message(chat_id, "⏳")
+            voice = update.message.voice
+            with tempfile.NamedTemporaryFile(suffix=".oga") as temp_audio_file:
+                voice_file = await voice.get_file()
+                await voice_file.download_to_drive(temp_audio_file.name)
+
+                whisper_transcriber = context.application.bot_data["whisper_transcriber"]
+                transcribed_text = await whisper_transcriber.transcribe(
+                    temp_audio_file.name,
+                    language=lang,
+                )
         except Exception as exc:
-            logger.warning("Voice status cleanup failed type=%s", type(exc).__name__)
+            logger.warning("Voice transcription failed type=%s", type(exc).__name__)
+            failed = True
+        finally:
+            if status_message is not None:
+                try:
+                    await context.bot.delete_message(chat_id, status_message.message_id)
+                except Exception as exc:
+                    logger.warning("Voice status cleanup failed type=%s", type(exc).__name__)
+    finally:
+        left = _voice_in_progress.get(chat_id, 1) - 1
+        if left > 0:
+            _voice_in_progress[chat_id] = left
+        else:
+            _voice_in_progress.pop(chat_id, None)
+
+    if failed:
+        await update.message.reply_text(translator.get_string("error_generic", lang))
+        _resume_held_text(context, chat_id)
+        return
 
     if transcribed_text and await _intercept_codes(update, context, transcribed_text, prompt=False):
+        _resume_held_text(context, chat_id)
         return
 
-    if transcribed_text:
-        # Send the transcribed text back to the user
-        await context.bot.send_message(chat_id, transcribed_text)
+    if not transcribed_text:
+        _resume_held_text(context, chat_id)
+        return
 
-        # Add message to buffer and store the latest update object
-        _capture_request_snapshot(
-            context,
-            chat_id,
-            language=lang,
-            route_intent=route_intent,
-        )
-        buffer = user_message_buffers.setdefault(chat_id, [])
-        buffer.append(transcribed_text)
-        user_last_update[chat_id] = update
-
-        # If a job is already scheduled for this user, remove it
-        if chat_id in user_job_trackers:
-            user_job_trackers[chat_id].schedule_removal()
-
-        # Schedule the processing job
-        new_job = context.job_queue.run_once(
-            process_buffered_messages,
-            when=0.8,  # 0.8-second delay (adjust as needed)
-            chat_id=chat_id,
-            name=f"process-msg-{chat_id}",
-        )
-        user_job_trackers[chat_id] = new_job
+    # The user sees the raw transcript at once; the model gets it marked as a
+    # voice message, so "send it as text" is answered instead of refused.
+    await context.bot.send_message(chat_id, transcribed_text)
+    _capture_request_snapshot(
+        context,
+        chat_id,
+        language=lang,
+        route_intent=route_intent,
+    )
+    user_message_buffers.setdefault(chat_id, []).append(_voice_turn(transcribed_text))
+    user_last_update[chat_id] = update
+    _schedule_buffered(context, chat_id)
 
 
 # DOCUMENT_LLM=local answers files with the small local model, so that mode
@@ -1494,8 +1537,7 @@ async def fast_reply_handler(
             async with llm_semaphore:
                 # No tools here: the drawing tool is offered by the agent path
                 # only, because offering it twice spends the output budget on a
-                # call that fails when the gateway drops tool requests, and the
-                # local fallback cannot run tools at all.
+                # call that fails when the gateway drops tool requests.
                 result = await _stream_fast_reply(
                     provider,
                     query,
@@ -1530,14 +1572,12 @@ async def fast_reply_handler(
         for payload in files:
             await _send_payload_file(update, payload, lang)
         if not final_answer:
-            if not files:
-                return
-            # The file went out, so the turn is not empty: record something the
-            # next question can refer to instead of skipping the turn entirely.
-            final_answer = "📄 " + ", ".join(payload.filename for payload in files)
-            await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
-        else:
-            await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
+            # The picture or the file went out, so the turn is not empty: record
+            # something the next question can refer to instead of skipping it.
+            final_answer = (
+                "📄 " + ", ".join(payload.filename for payload in files) if files else "🎨"
+            )
+        await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
 
         # Document text stays out of the in-memory history: it is far larger than
         # the memory budget and would evict every earlier turn.
@@ -2068,18 +2108,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     buffer.append(message_text)
     user_last_update[chat_id] = update
 
-    # If a job is already scheduled for this user, remove it
-    if chat_id in user_job_trackers:
-        user_job_trackers[chat_id].schedule_removal()
-
-    # Schedule the processing job
-    new_job = context.job_queue.run_once(
-        process_buffered_messages,
-        when=0.8,  # 0.8-second delay (adjust as needed)
-        chat_id=chat_id,
-        name=f"process-msg-{chat_id}",
-    )
-    user_job_trackers[chat_id] = new_job
+    _schedule_buffered(context, chat_id)
 
 
 # Telegram already re-encodes photos as JPEG well under this size; it guards
@@ -2432,6 +2461,11 @@ async def send_rich(update, text: str, **kwargs):
 async def process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Processes the buffered messages for a user after the timeout."""
     chat_id = context.job.chat_id
+    if _voice_in_progress.get(chat_id):
+        # A voice from this chat is still being transcribed; its handler starts
+        # this job again, so the text and the voice are answered as one turn.
+        user_job_trackers.pop(chat_id, None)
+        return
 
     # Immediately retrieve and clear the user's data to avoid race conditions
     buffered_messages = user_message_buffers.pop(chat_id, [])
@@ -2932,7 +2966,9 @@ async def main_async() -> None:
             timeout_seconds=config.SETTINGS.omnirouter_timeout_seconds,
             context_window=config.SETTINGS.omnirouter_context_tokens,
         )
-        inference_provider = FallbackInferenceProvider(omnirouter_provider, ollama_provider)
+        # Failover, the local gemma4:e2b included, is OmniRoute's job (combo
+        # brainy-chat): one place decides, for tool requests as well.
+        inference_provider = omnirouter_provider
     else:
         inference_provider = ollama_provider
 

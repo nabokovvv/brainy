@@ -18,6 +18,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from brainy_core import ocr
+
 from brainy_core.documents import (
     MAX_FILE_BYTES,
     MAX_TEXT_CHARS,
@@ -73,6 +75,14 @@ def _xlsx_bytes(rows: list[list[object]], title: str = "Продажи") -> byte
 
 
 class TextAndCsvTests(unittest.TestCase):
+    def test_blank_lines_between_paragraphs_survive(self) -> None:
+        # Live: a translated .md came back as one block, because the reader had
+        # dropped every blank line before the model saw the text.
+        text = "# Title\n\nFirst  paragraph.\n\n\n\n- one\n- two\n\nLast."
+        document = extract_document(text.encode(), "note.md")
+
+        self.assertEqual(document.text, "# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast.")
+
     def test_prose_with_commas_stays_prose(self) -> None:
         # Regression: the CSV reader used to turn every comma into a column break.
         text = "Просто текст, с запятой, и ещё одной.\nВторая строка."
@@ -249,8 +259,93 @@ class PdfTests(unittest.TestCase):
         writer.write(buffer)
 
         with self.assertRaises(DocumentError) as caught:
-            extract_document(buffer.getvalue(), "scan.pdf")
+            with patch("brainy_core.ocr.ocr_pdf", side_effect=ocr.OcrUnavailable("x")):
+                extract_document(buffer.getvalue(), "scan.pdf")
         self.assertEqual(caught.exception.reason, REASON_NEEDS_OCR)
+
+    def test_a_scan_is_read_by_ocr_and_marked_as_such(self) -> None:
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        for _ in range(2):
+            writer.add_blank_page(width=200, height=200)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        pages = (["Rental  agreement 47", "", "Annex 1"], 25)
+
+        with patch("brainy_core.ocr.ocr_pdf", return_value=pages) as read:
+            document = extract_document(buffer.getvalue(), "scan.pdf")
+
+        read.assert_called_once()
+        self.assertEqual(document.text, "Rental agreement 47\n\nAnnex 1")
+        self.assertIn(
+            "scanned: text recognised by OCR, may contain recognition errors", document.notes
+        )
+        self.assertIn("OCR read 3 of 25 pages", document.notes)
+
+    def test_ocr_that_finds_nothing_still_says_needs_ocr(self) -> None:
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+
+        with self.assertRaises(DocumentError) as caught:
+            with patch("brainy_core.ocr.ocr_pdf", return_value=(["  ", ""], 2)):
+                extract_document(buffer.getvalue(), "scan.pdf")
+        self.assertEqual(caught.exception.reason, REASON_NEEDS_OCR)
+
+    def test_a_text_pdf_never_starts_the_ocr(self) -> None:
+        with patch("brainy_core.ocr.ocr_pdf") as read:
+            extract_document(_fixture("sample.pdf"), "sample.pdf")
+        read.assert_not_called()
+
+    def test_an_expired_deadline_skips_the_ocr(self) -> None:
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+
+        with (
+            patch("brainy_core.ocr.ocr_pdf") as read,
+            patch("brainy_core.documents.time.monotonic", return_value=49.5),
+        ):
+            with self.assertRaises(DocumentError):
+                extract_document(buffer.getvalue(), "scan.pdf", deadline=50.0)
+        read.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the system OCR is macOS Vision")
+class SystemOcrTests(unittest.TestCase):
+    def test_a_real_scan_is_read_in_the_sandboxed_child(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+
+        if not ocr.available():
+            self.skipTest("Vision/Quartz bindings are not installed")
+        font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 40)
+        image = Image.new("RGB", (1240, 600), "white")
+        ImageDraw.Draw(image).text(
+            (80, 120), "Deposit 2500 EUR, ends 31 March 2028", font=font, fill="black"
+        )
+        buffer = io.BytesIO()
+        image.save(buffer, "PDF", resolution=150)
+
+        document = extract_document(buffer.getvalue(), "scan.pdf")
+
+        self.assertIn("2500 EUR", document.text)
+        self.assertIn("31 March 2028", document.text)
+        self.assertIn(
+            "scanned: text recognised by OCR, may contain recognition errors", document.notes
+        )
+
+    def test_garbage_is_a_clean_failure(self) -> None:
+        if not ocr.available():
+            self.skipTest("Vision/Quartz bindings are not installed")
+        with self.assertRaises(ocr.OcrUnavailable):
+            ocr.ocr_pdf(b"%PDF-1.4 not really a pdf")
 
     def test_encrypted_pdf_is_reported_as_password_protected(self) -> None:
         from pypdf import PdfWriter
@@ -276,7 +371,8 @@ class PdfTests(unittest.TestCase):
         writer.write(buffer)
 
         with self.assertRaises(DocumentError):
-            extract_document(buffer.getvalue(), "blank.pdf")
+            with patch("brainy_core.ocr.ocr_pdf", side_effect=ocr.OcrUnavailable("x")):
+                extract_document(buffer.getvalue(), "blank.pdf")
         # A blank page has no text, so the reason is OCR; the point here is that
         # a multi-page file is parsed rather than crashing.
         self.assertTrue(buffer.getvalue().startswith(b"%PDF"))

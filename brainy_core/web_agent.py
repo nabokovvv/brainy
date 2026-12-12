@@ -351,7 +351,14 @@ class WebAgent:
                 temperature=0.3,
                 tools=tools,
             )
-            result = await self._complete(request, llm_gate, on_text)
+            try:
+                result = await self._complete(request, llm_gate, on_text)
+            except ProviderResponseError:
+                if not (bag.images or bag.files):
+                    raise
+                # Only the closing sentence came back empty: the picture or file
+                # exists and is handed over below.
+                break
             if not result.tool_calls:
                 text = result.text.strip()
                 if not text and not (bag.images or bag.files):

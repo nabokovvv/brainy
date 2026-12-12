@@ -15,7 +15,9 @@ Formats fall into two groups:
 * verbatim text - ``md``, ``txt``, ``csv``, ``tsv``, ``json``, source code and
   anything else that is plain text;
 * converted - ``html``, ``docx``, ``xlsx``, ``pdf``, rendered from a small block
-  model parsed out of the model's markdown (``pyromark`` gives the events).
+  model parsed out of the model's markdown (``pyromark`` gives the events). A
+  complete HTML document (``<!doctype html>``/``<html>``) is the exception: it is
+  the page the user asked for and ships verbatim.
 
 The block model exists so every renderer sees the same structure: a heading is a
 heading in a Word file, in a PDF and in HTML, and a table is a table in all
@@ -1343,6 +1345,11 @@ def _render(blocks: Sequence[Block], text: str, extension: str, title: str) -> b
             return _verbatim(text)
         return _verbatim(text)
     if extension in {"html", "htm"}:
+        # A complete page (a game, an animation, a 3D scene) is what the user
+        # asked for: it ships as written. The bot and Telegram never render it;
+        # the user opens it in a browser. Anything else is a document in Markdown.
+        if _HTML_DOCUMENT.match(text):
+            return _verbatim(text)
         return render_html(blocks, title)
     if extension == "docx":
         return render_docx(blocks, title)
@@ -1355,6 +1362,9 @@ def _render(blocks: Sequence[Block], text: str, extension: str, title: str) -> b
     # Anything else that is text ships verbatim with its own extension: a .py or
     # .sql file is code, not a document to convert.
     return _verbatim(text)
+
+
+_HTML_DOCUMENT = re.compile(r"\A\s*(?:<!--.*?-->\s*)*(?:<!doctype\s+html\b|<html\b)", re.I | re.S)
 
 
 def export_file(filename: object, content: object) -> FilePayload:

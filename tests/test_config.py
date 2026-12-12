@@ -108,7 +108,7 @@ class SettingsTests(unittest.TestCase):
 
         settings.validate()
 
-        self.assertEqual(settings.omnirouter_model, "brainy-fast")
+        self.assertEqual(settings.omnirouter_model, "brainy-chat")
 
     def test_rumble_backend_is_accepted_with_default_paths(self) -> None:
         settings = Settings.from_env({"WHISPER_BACKEND": " Rumble "})

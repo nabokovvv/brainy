@@ -157,15 +157,22 @@ class ToolAgent:
         started = asyncio.get_running_loop().time()
         calls = 0
         for _ in range(self._max_steps):
-            result = await self._complete(messages, on_text, self._max_output_tokens)
-            if (
-                result.finish_reason == "length"
-                and not result.text.strip()
-                and not result.tool_calls
-            ):
-                # The budget went into thinking. One retry with room beats
-                # answering with nothing on a request the model did handle.
-                result = await self._complete(messages, on_text, self._retry_output_tokens)
+            try:
+                result = await self._complete(messages, on_text, self._max_output_tokens)
+                if (
+                    result.finish_reason == "length"
+                    and not result.text.strip()
+                    and not result.tool_calls
+                ):
+                    # The budget went into thinking. One retry with room beats
+                    # answering with nothing on a request the model did handle.
+                    result = await self._complete(messages, on_text, self._retry_output_tokens)
+            except ProviderResponseError:
+                if not (bag.images or bag.files):
+                    raise
+                # Only the closing sentence came back empty (a live gemma4:e2b did
+                # this after every picture): the artefacts are handed over below.
+                break
             if not result.tool_calls:
                 text = result.text.strip()
                 if not text and not (bag.images or bag.files):

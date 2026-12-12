@@ -129,7 +129,7 @@ class Settings:
             .strip()
             .rstrip("/"),
             omnirouter_api_key=_optional_env(source.get("OMNIROUTER_API_KEY")),
-            omnirouter_model=source.get("OMNIROUTER_MODEL", "brainy-fast").strip(),
+            omnirouter_model=source.get("OMNIROUTER_MODEL", "brainy-chat").strip(),
             omnirouter_timeout_seconds=_env_float(
                 source.get("OMNIROUTER_TIMEOUT"),
                 default=60.0,

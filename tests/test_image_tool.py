@@ -238,6 +238,31 @@ class ImageToolAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(reply.images), 1)
         self.assertEqual(reply.text, "")
 
+    async def test_an_empty_closing_turn_after_a_picture_keeps_the_picture(self) -> None:
+        # Live: gemma4:e2b drew, then answered with nothing; the provider calls
+        # that an invalid response and the picture used to be lost with it.
+        class EmptyAfterPicture(_Provider):
+            async def chat(self, request: ChatRequest) -> ChatResult:
+                if self.requests:
+                    self.requests.append(request)
+                    raise ProviderResponseError(MODEL.provider)
+                return await super().chat(request)
+
+        provider = EmptyAfterPicture(_result(tool_calls=(_call(),)))
+
+        reply = await ImageToolAgent(provider, _Generator()).run("нарисуй кота", "ru")
+
+        self.assertEqual(len(reply.images), 1)
+        self.assertEqual(reply.text, "")
+
+    async def test_an_empty_answer_without_a_picture_is_still_an_error(self) -> None:
+        class Empty(_Provider):
+            async def chat(self, request: ChatRequest) -> ChatResult:
+                raise ProviderResponseError(MODEL.provider)
+
+        with self.assertRaises(ProviderResponseError):
+            await ImageToolAgent(Empty(), _Generator()).run("привет", "ru")
+
     async def test_a_model_that_only_asks_for_an_unknown_tool_never_answers(self) -> None:
         provider = _Provider(
             _result(tool_calls=(_call("web_search"),)), _result(tool_calls=(_call("web_search"),))

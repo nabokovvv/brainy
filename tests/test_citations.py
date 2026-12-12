@@ -71,6 +71,16 @@ class RankSourcesTests(unittest.TestCase):
         # Rounding is to the answer's own places: "90" does not match "89,8726".
         self.assertEqual(rank_sources(candidates, "Курс около 90 ₽ и 93,1."), [0, 1])
 
+    def test_a_two_digit_figure_does_not_keep_a_page_without_the_rate(self) -> None:
+        candidates = [
+            ("https://banki.example/1", "Курс евро ЦБ на 11 декабря — 90,0556."),
+            ("https://frank.example/2", "11 декабря рубль укрепился."),
+        ]
+
+        picked = rank_sources(candidates, "Курс евро ЦБ на 11 декабря — 90,0556 рубля.")
+
+        self.assertEqual(picked, [0])
+
     def test_a_two_digit_figure_orders_but_does_not_drop(self) -> None:
         candidates = [
             ("https://a.example/1", "Antonio Guterres is the UN Secretary-General."),

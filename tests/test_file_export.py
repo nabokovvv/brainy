@@ -432,6 +432,31 @@ class TypographyTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
+    def test_a_complete_html_page_ships_as_written(self) -> None:
+        # Live: a 3D aquarium in three.js came back as escaped code on a page.
+        page = (
+            "<!-- aquarium -->\n<!DOCTYPE html>\n<html><head><style>body{margin:0}</style></head>"
+            "<body><script>const fish = 3; if (fish < 4) {}</script></body></html>"
+        )
+
+        payload = export_file("aquarium.html", page)
+
+        self.assertEqual(payload.data, (page + "\n").encode())
+        self.assertEqual(payload.mime_type, "text/html")
+
+    def test_markdown_for_an_html_file_is_still_a_rendered_document(self) -> None:
+        payload = export_file("report.html", "# Report\n\n<script>alert(1)</script> text\n")
+
+        self.assertIn(b"<h1>Report</h1>", payload.data)
+        self.assertNotIn(b"<script>alert(1)</script>", payload.data)
+
+    def test_html_mentioned_inside_markdown_is_not_a_page(self) -> None:
+        payload = export_file("note.html", "Use <!DOCTYPE html> at the top.\n")
+
+        # Rendered as a document (inline markup is dropped), not shipped verbatim.
+        self.assertNotIn(b"Use <!DOCTYPE html>", payload.data)
+        self.assertIn(b"<p>Use", payload.data)
+
     def test_html_and_docx_can_be_rendered_from_blocks_directly(self) -> None:
         blocks = parse_blocks("# T\n\nтекст\n")
         self.assertIn(b"<h1>T</h1>", render_html(blocks, "T"))
