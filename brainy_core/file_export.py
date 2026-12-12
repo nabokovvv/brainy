@@ -33,6 +33,8 @@ import threading
 import json as json_module
 import re
 import unicodedata
+
+from brainy_core.math_text import latex_to_text
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -1377,11 +1379,11 @@ def export_file(filename: object, content: object) -> FilePayload:
         raise FileFormatError(REASON_EMPTY)
     name, extension = sanitize_filename(filename)
     title = name.rsplit(".", 1)[0]
-    blocks = (
-        parse_blocks(text)
-        if extension in CONVERTED_FORMATS or extension in {"csv", "tsv", "txt"}
-        else ()
-    )
+    converted = extension in CONVERTED_FORMATS or extension in {"csv", "tsv", "txt"}
+    if converted and not (extension in {"html", "htm"} and _HTML_DOCUMENT.match(text)):
+        # A rendered document cannot show LaTeX: formulas become Unicode text.
+        text = latex_to_text(text)
+    blocks = parse_blocks(text) if converted else ()
     data = _render(blocks, text, extension, title)
     if not data:
         raise FileFormatError(REASON_EMPTY)

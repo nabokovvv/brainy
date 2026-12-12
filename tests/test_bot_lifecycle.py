@@ -567,7 +567,7 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(message.replies, ["web_unavailable:en"])
 
-    async def test_buffer_keeps_route_and_language_from_first_message(self) -> None:
+    async def test_buffer_takes_route_and_language_from_newest_message(self) -> None:
         chat_id = 21
         queue = StablePriorityQueue(maxsize=1)
         message = _Message()
@@ -582,20 +582,52 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
         bot.user_message_buffers[chat_id] = ["first"]
         bot.user_last_update[chat_id] = update
         bot._capture_request_snapshot(context, chat_id)
+        # Web switched on between the two messages of one batch.
         context.chat_data.update(language="en", web_enabled=True)
+        bot.user_message_buffers[chat_id].append("second")
+        bot._capture_request_snapshot(context, chat_id)
+        context.chat_data.update(language="de", web_enabled=False)
 
         try:
             await bot.process_buffered_messages(context)
             _, request = await queue.get()
 
-            self.assertEqual(request.language, "ru")
-            self.assertIs(request.route_intent, RouteIntent.LOCAL)
+            self.assertEqual(request.language, "en")
+            self.assertIs(request.route_intent, RouteIntent.WEB)
         finally:
             queue.task_done()
             bot.user_message_buffers.pop(chat_id, None)
             bot.user_last_update.pop(chat_id, None)
             bot.user_job_trackers.pop(chat_id, None)
             bot.user_request_snapshots.pop(chat_id, None)
+
+    async def test_new_chat_drops_the_pending_batch(self) -> None:
+        # /new must not let the debounce job answer what was typed before it.
+        chat_id = 22
+        job = SimpleNamespace(removed=False)
+        job.schedule_removal = lambda: setattr(job, "removed", True)
+        message = _Message()
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=message)
+        context = SimpleNamespace(
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(bot_data={"translator": _Translator()}),
+        )
+        bot.user_message_buffers[chat_id] = ["old question"]
+        bot.user_last_update[chat_id] = update
+        bot.user_request_snapshots[chat_id] = ("ru", RouteIntent.WEB)
+        bot.user_job_trackers[chat_id] = job
+
+        await bot.new_chat(update, context)
+
+        for registry in (
+            bot.user_message_buffers,
+            bot.user_last_update,
+            bot.user_request_snapshots,
+            bot.user_job_trackers,
+        ):
+            self.assertNotIn(chat_id, registry)
+        self.assertTrue(job.removed)
+        self.assertEqual(message.replies, ["new_chat_confirm:ru"])
 
     async def test_web_toggle_updates_chat_state_without_running_search(self) -> None:
         callback = _CallbackQuery(bot.ACTION_TOGGLE_WEB)

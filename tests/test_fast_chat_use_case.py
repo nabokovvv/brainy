@@ -97,6 +97,7 @@ class ReplyLanguageRuleTests(unittest.TestCase):
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
                 self.assertIn(rule, prompt)
+                self.assertIn("never LaTeX", prompt)
 
     def test_the_rule_names_the_chat_language_and_the_exceptions(self) -> None:
         from brainy_core.reply_language import reply_language_rule

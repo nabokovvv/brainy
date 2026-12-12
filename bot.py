@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 import httpx
 import telegram.error
 from telegramify_markdown import ContentType, telegramify
+
+from brainy_core.math_text import latex_to_text
 from telegram import (
     BotCommand,
     ForceReply,
@@ -624,12 +626,12 @@ def _capture_request_snapshot(
     language: str | None = None,
     route_intent: RouteIntent | None = None,
 ) -> None:
-    user_request_snapshots.setdefault(
-        chat_id,
-        (
-            language or context.chat_data.get("language", "en"),
-            route_intent or _current_route_intent(context),
-        ),
+    # The newest message wins: a setting changed between two messages of one
+    # batch applies to the batch, and a snapshot left behind by an abandoned
+    # batch can never decide the next question.
+    user_request_snapshots[chat_id] = (
+        language or context.chat_data.get("language", "en"),
+        route_intent or _current_route_intent(context),
     )
 
 
@@ -913,6 +915,11 @@ async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     translator = context.application.bot_data["translator"]
     clear(chat_id)
     user_message_buffers.pop(chat_id, None)
+    user_last_update.pop(chat_id, None)
+    user_request_snapshots.pop(chat_id, None)
+    job = user_job_trackers.pop(chat_id, None)
+    if job is not None:
+        job.schedule_removal()
     await update.message.reply_text(translator.get_string("new_chat_confirm", lang))
 
 
@@ -2406,6 +2413,9 @@ async def send_rich(update, text: str, **kwargs):
     if not text:
         return
 
+    # LaTeX is not rendered by Telegram, and a pair of prices ("$5-$10") would be
+    # read as a formula: formulas become Unicode text, other dollars stay literal.
+    text = latex_to_text(text)
     tail_keys = ("reply_markup", "link_preview_options")
     tail_kwargs = {k: kwargs[k] for k in tail_keys if k in kwargs}
     base_kwargs = {k: v for k, v in kwargs.items() if k not in tail_keys and k != "parse_mode"}

@@ -87,6 +87,15 @@ class SendRichTests(unittest.IsolatedAsyncioTestCase):
         upd.message.reply_text.assert_not_called()
         upd.message.reply_document.assert_not_called()
 
+    async def test_formulas_arrive_as_text_and_prices_keep_their_dollars(self):
+        upd = self._make_update()
+        await send_rich(upd, "Время $t = \\frac{690}{60}$ ч, тариф $5-$10.")
+        upd.message.reply_text.assert_called_once()
+        self.assertEqual(
+            upd.message.reply_text.call_args.args[0], "Время t = 690/60 ч, тариф $5-$10."
+        )
+        self.assertFalse(upd.message.reply_text.call_args.kwargs.get("entities"))
+
     async def test_plain_message_sent_once_without_parse_mode(self):
         upd = self._make_update()
         await send_rich(upd, "Just a short answer.")
