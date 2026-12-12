@@ -1217,10 +1217,11 @@ async def _publish_draft_updates(
 _voice_in_progress: dict[int, int] = {}
 
 VOICE_TURN_NOTE = (
-    "[Voice message. The app transcribed it automatically and the user already sees this raw "
-    "transcript. If the user asks for it as text, return the transcript with spelling, "
-    "punctuation and grammar lightly corrected: keep the words, their order and the meaning, "
-    "add nothing and drop nothing.]"
+    "[Voice message, transcribed automatically by the app; the user already sees this raw "
+    "transcript. If the user asks for it as text, reply with the cleaned-up transcript only: "
+    "fix punctuation (commas, dashes, full stops, sentence breaks), spelling and clearly wrong "
+    "word endings. Keep the speaker's words, their order and the meaning; do not summarise, "
+    "add or drop anything, and do not guess words that are unclear.]"
 )
 
 

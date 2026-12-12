@@ -725,6 +725,41 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bot.user_job_trackers.pop(chat_id, None)
             bot.user_request_snapshots.pop(chat_id, None)
 
+    async def test_the_voice_is_marked_before_the_hourglass_is_sent(self) -> None:
+        # Sending the hourglass is an await: a text arriving during it must
+        # already see the voice, or it is answered alone.
+        chat_id = 17
+        seen: list[object] = []
+
+        class _WatchingBot(_Bot):
+            async def send_message(self, *args: object, **kwargs: object) -> object:
+                seen.append(bot._voice_in_progress.get(chat_id))
+                return await super().send_message(*args, **kwargs)
+
+        message = _Message(_Voice())
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=message)
+        context = SimpleNamespace(
+            bot=_WatchingBot(),
+            chat_data={"language": "ru"},
+            job_queue=_JobQueue(),
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "whisper_transcriber": _SuccessfulTranscriber(),
+                }
+            ),
+        )
+        try:
+            await bot.handle_voice_message(update, context)
+
+            self.assertEqual(seen[0], 1)
+            self.assertNotIn(chat_id, bot._voice_in_progress)
+        finally:
+            bot.user_message_buffers.pop(chat_id, None)
+            bot.user_last_update.pop(chat_id, None)
+            bot.user_job_trackers.pop(chat_id, None)
+            bot.user_request_snapshots.pop(chat_id, None)
+
     async def test_a_failed_voice_still_answers_the_text_that_waited(self) -> None:
         chat_id = 16
         job_queue = _JobQueue()
@@ -754,9 +789,9 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     def test_the_voice_note_asks_for_a_light_cleanup_and_nothing_invented(self) -> None:
         note = bot.VOICE_TURN_NOTE
-        self.assertIn("transcribed it automatically", note)
-        self.assertIn("lightly corrected", note)
-        self.assertIn("add nothing and drop nothing", note)
+        self.assertIn("transcribed automatically", note)
+        self.assertIn("fix punctuation", note)
+        self.assertIn("do not summarise, add or drop anything", note)
 
     async def test_voice_keeps_route_and_language_from_before_transcription(self) -> None:
         chat_id = 13
