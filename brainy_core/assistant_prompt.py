@@ -33,7 +33,10 @@ def tool_rules(*, can_draw: bool, can_send_file: bool) -> list[str]:
         rules.append(
             "Call send_file only when the user asks for a file, asks to save or export an "
             "answer as a file, or asks for a changed version of a file they sent. Name the "
-            "file with a real extension and say in one or two sentences what it must contain."
+            "file with a real extension and say in one or two sentences what it must contain. "
+            "Code longer than about 30 lines, a web page, a script or a changed version of a "
+            "file always goes into one complete file through send_file, never into the chat "
+            "and never in parts."
         )
     if rules:
         rules.append(

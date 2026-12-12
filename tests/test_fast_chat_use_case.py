@@ -99,6 +99,17 @@ class ReplyLanguageRuleTests(unittest.TestCase):
                 self.assertIn(rule, prompt)
                 self.assertIn("never LaTeX", prompt)
 
+    def test_code_and_pages_go_into_one_file(self) -> None:
+        from brainy_core.assistant_prompt import build_system_prompt
+        from brainy_core.file_tool import file_system_prompt
+
+        for prompt in (
+            build_system_prompt("ru", can_draw=True, can_send_file=True),
+            file_system_prompt("ru"),
+        ):
+            self.assertIn("never into the chat", prompt)
+            self.assertIn("web page", prompt)
+
     def test_the_rule_names_the_chat_language_and_the_exceptions(self) -> None:
         from brainy_core.reply_language import reply_language_rule
 

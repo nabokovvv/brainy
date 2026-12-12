@@ -97,6 +97,9 @@ class FilePayload:
     mime_type: str
     extension: str
     format: str
+    # The text the file was built from; kept in the chat memory so the next
+    # "improve it" or "continue" sees the file, not only its name.
+    source: str = ""
 
     @property
     def byte_size(self) -> int:
@@ -1395,6 +1398,7 @@ def export_file(filename: object, content: object) -> FilePayload:
         mime_type=MIME_TYPES.get(extension, "text/plain"),
         extension=extension,
         format=extension,
+        source=text,
     )
 
 

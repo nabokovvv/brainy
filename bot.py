@@ -1402,6 +1402,30 @@ def _document_error_text(translator, lang: str, reason: str) -> str:
     return f"{text}\n{supported_hint()}" if reason == REASON_UNSUPPORTED else text
 
 
+# How much of a sent file the chat memory keeps, at most half the memory budget.
+_FILE_MEMORY_CHARS = 30_000
+
+
+def _assistant_turn(context: ContextTypes.DEFAULT_TYPE, text: str, files) -> str:
+    """What the memory keeps of a reply: the sentence plus the files' own text.
+
+    Live: after a file the memory held only "📄 name", so "there are broken
+    pictures, improve it" was answered with "I can't see any design", and
+    "continue" wrote a new, shorter page instead of the same one.
+    """
+
+    limit = min(_FILE_MEMORY_CHARS, _current_memory_budget(context) // 2)
+    parts = [text]
+    for payload in files:
+        source = (payload.source or "").strip()
+        if not source or limit <= 0:
+            continue
+        shown = source[:limit]
+        cut = "\n[… file truncated in memory]" if len(source) > limit else ""
+        parts.append(f"[file sent: {payload.filename}]\n```{payload.extension}\n{shown}{cut}\n```")
+    return "\n\n".join(part for part in parts if part)
+
+
 def _history_query(query: str, documents: tuple[ExtractedDocument, ...]) -> str:
     if not documents:
         return query
@@ -1592,7 +1616,7 @@ async def fast_reply_handler(
         add_turn(
             chat_id,
             ChatMessage(role="user", content=_history_query(query, extracted)),
-            ChatMessage(role="assistant", content=final_answer),
+            ChatMessage(role="assistant", content=_assistant_turn(context, final_answer, files)),
         )
 
         latency_badge = _reply_footer(
@@ -1907,7 +1931,9 @@ async def agentic_web_reply_handler(
             add_turn(
                 chat_id,
                 ChatMessage(role="user", content=query),
-                ChatMessage(role="assistant", content=answer_text),
+                ChatMessage(
+                    role="assistant", content=_assistant_turn(context, answer_text, answer.files)
+                ),
             )
             elapsed_s = time.perf_counter() - started_at
             logger.info(

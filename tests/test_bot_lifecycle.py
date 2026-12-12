@@ -963,6 +963,36 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.role for m in history], ["user", "assistant"])
         self.assertEqual(history[0].content, "latest rust?")
 
+    async def test_memory_keeps_the_text_of_a_sent_file(self) -> None:
+        # Live: memory held only "📄 name"; "improve it" got "I can't see the design".
+        from brainy_core.file_export import export_file
+
+        page = "<!DOCTYPE html><html><body><h1>Coffee</h1></body></html>"
+        payload = export_file("coffee.html", page)
+        agent = _FakeAgent(dataclasses.replace(_agent_answer(""), files=(payload,)))
+        context = self._context(agent)
+
+        with patch.object(bot, "_current_memory_budget", lambda _context: 10_000):
+            await self._run(context, "make a coffee page")
+
+        history = bot.get_history(4242, 10_000)
+        self.assertIn("📄 coffee.html", history[-1].content)
+        self.assertIn("[file sent: coffee.html]", history[-1].content)
+        self.assertIn("<h1>Coffee</h1>", history[-1].content)
+
+    def test_a_long_file_is_cut_to_half_the_memory_budget(self) -> None:
+        from brainy_core.file_export import export_file
+
+        payload = export_file("big.py", "x = 1\n" * 4000)
+        with patch.object(bot, "_current_memory_budget", lambda _context: 10_000):
+            kept = bot._assistant_turn(None, "Done.", (payload,))
+            self.assertEqual(bot._assistant_turn(None, "Done.", ()), "Done.")
+        self.assertTrue(kept.startswith("Done."))
+        self.assertIn("[… file truncated in memory]", kept)
+        self.assertLess(len(kept), 5_200)
+        with patch.object(bot, "_current_memory_budget", lambda _context: 0):
+            self.assertEqual(bot._assistant_turn(None, "Done.", (payload,)), "Done.")
+
     async def test_a_web_answer_cut_at_the_cap_says_so(self) -> None:
         await self._run(self._context(_FakeAgent(_agent_answer("Half of", truncated=True))))
         self.assertIn("answer_truncated:en", self.sent[0][0])
@@ -1890,6 +1920,19 @@ class FileToolReplyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(message.documents), 1)
         self.assertIn("report.md", final[0])
+
+    async def test_the_next_turn_sees_the_file_that_was_sent(self) -> None:
+        # Live: "improve it" after a page got "I can't see any design".
+        provider = _FileProvider(content="<!DOCTYPE html><html><h1>Кофе</h1></html>\n")
+        message = _ImageMessage()
+        context = self._context(provider)
+        update = self._update(message)
+
+        with patch.object(bot, "_current_memory_budget", lambda _context: 10_000):
+            await self._ask(context, update, "сделай страницу файлом")
+            history = bot.get_history(501, 10_000)
+
+        self.assertIn("<h1>Кофе</h1>", history[-1].content)
 
     async def test_the_writer_sees_the_previous_answer(self) -> None:
         provider = _FileProvider(content="готово\n")
