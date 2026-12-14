@@ -8,7 +8,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +16,11 @@ from typing import Any
 
 import httpx
 
+from brainy_core.ops_alerts import get_alerter
 from brainy_core.search import SearchProvider, SearchQuery, SearchResult
+
+
+QUOTA_WARN_PERCENT = 80
 
 
 class WebSearchError(RuntimeError):
@@ -55,10 +59,30 @@ class ProviderConfig:
 class MonthlyQuotaLedger:
     """Persistent UTC calendar-month request ledger with fail-closed state."""
 
-    def __init__(self, path: str | os.PathLike[str], providers: Sequence[ProviderConfig]) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        providers: Sequence[ProviderConfig],
+        on_event: Callable[[str, str, str], None] | None = None,
+    ) -> None:
         self._path = Path(path).expanduser()
         self._providers = {provider.name: provider for provider in providers}
         self._lock = asyncio.Lock()
+        # (event, month, detail) for the owner: quota nearly spent, a provider
+        # disabled, Web ON switched off. Fired on the transition only.
+        self._on_event = on_event
+
+    def _emit(self, event: str, state: dict[str, Any], detail: str = "") -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(event, str(state.get("month", "")), detail)
+        except Exception:
+            # Alerting must never break a search.
+            return
+
+    def _used_total(self, state: dict[str, Any]) -> int:
+        return sum(int(state["providers"].get(name, {}).get("used", 0)) for name in self._providers)
 
     async def reserve(self, provider_name: str) -> bool:
         async with self._lock:
@@ -70,19 +94,30 @@ class MonthlyQuotaLedger:
             provider = self._providers[provider_name]
             if record["failed"] or record["used"] >= provider.monthly_limit:
                 return False
+            before = self._used_total(state)
             record["used"] += 1
             self._save(state)
+            total = sum(item.monthly_limit for item in self._providers.values())
+            threshold = -(-total * QUOTA_WARN_PERCENT // 100)
+            if before < threshold <= before + 1:
+                self._emit("warn", state, f"{before + 1} из {total} ({QUOTA_WARN_PERCENT}%)")
             return True
 
     async def mark_failed(self, provider_name: str) -> None:
         async with self._lock:
             state = self._load()
             self._roll_month(state)
-            if provider_name in state["providers"]:
-                state["providers"][provider_name]["failed"] = True
-            if self._all_unavailable(state):
-                state["global_disabled"] = True
+            newly_failed = False
+            record = state["providers"].get(provider_name)
+            if record is not None:
+                newly_failed = not record.get("failed")
+                record["failed"] = True
+            newly_disabled = self._latch_if_exhausted(state)
             self._save(state)
+            if newly_failed:
+                self._emit("failed", state, provider_name)
+            if newly_disabled:
+                self._emit("disabled", state)
 
     async def is_globally_disabled(self) -> bool:
         async with self._lock:
@@ -103,9 +138,18 @@ class MonthlyQuotaLedger:
         async with self._lock:
             state = self._load()
             self._roll_month(state)
-            if self._all_unavailable(state):
-                state["global_disabled"] = True
+            newly_disabled = self._latch_if_exhausted(state)
             self._save(state)
+            if newly_disabled:
+                self._emit("disabled", state)
+
+    def _latch_if_exhausted(self, state: dict[str, Any]) -> bool:
+        """Latch Web ON off; True only on the transition from on to off."""
+
+        if state["global_disabled"] or not self._all_unavailable(state):
+            return False
+        state["global_disabled"] = True
+        return True
 
     def _load(self) -> dict[str, Any]:
         month = _current_month()
@@ -369,7 +413,11 @@ def build_rotating_provider(
     }
     return RotatingSearchProvider(
         tuple((item, adapters[item.name]) for item in provider_configs),
-        MonthlyQuotaLedger(settings.search_quota_state_path, provider_configs),
+        MonthlyQuotaLedger(
+            settings.search_quota_state_path,
+            provider_configs,
+            on_event=lambda event, month, detail: get_alerter().quota_event(event, month, detail),
+        ),
     )
 
 

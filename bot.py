@@ -104,6 +104,7 @@ from brainy_core.documents import (
     supported_hint,
 )
 from brainy_core.query_planner import plan_search_queries
+from brainy_core import ops_alerts
 from brainy_core.providers.web_search import RotatingSearchProvider, build_rotating_provider
 from brainy_core.scheduling import StablePriorityQueue
 from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
@@ -134,6 +135,15 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+
+
+def _failure_text(translator, key: str, lang: str) -> str:
+    """The "it did not work" reply; each one counts toward the error-burst alert."""
+
+    ops_alerts.get_alerter().record_user_error(key)
+    return translator.get_string(key, lang)
+
+
 _draft_ids = itertools.count(1)
 _DRAFT_UPDATE_INTERVAL_SECONDS = 0.35
 _DRAFT_TEXT_LIMIT = 4096
@@ -1304,7 +1314,7 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
             _voice_in_progress.pop(chat_id, None)
 
     if failed:
-        await update.message.reply_text(translator.get_string("error_generic", lang))
+        await update.message.reply_text(_failure_text(translator, "error_generic", lang))
         _resume_held_text(context, chat_id)
         return
 
@@ -1653,10 +1663,10 @@ async def fast_reply_handler(
         )
     except ProviderError as exc:
         logger.warning("Fast reply provider failure code=%s", exc.code.value)
-        await update.message.reply_text(translator.get_string("error_generic", lang))
+        await update.message.reply_text(_failure_text(translator, "error_generic", lang))
     except Exception as exc:
         logger.error("Fast reply failed type=%s", type(exc).__name__, exc_info=True)
-        await update.message.reply_text(translator.get_string("error_generic", lang))
+        await update.message.reply_text(_failure_text(translator, "error_generic", lang))
     finally:
         if not draft_task.done():
             draft_task.cancel()
@@ -1691,7 +1701,7 @@ async def grounded_web_reply_handler(
     provider = context.application.bot_data.get("inference_provider")
     llm_semaphore = context.application.bot_data["llm_semaphore"]
     if gateway is None or synthesizer is None or provider is None:
-        await reply_target.reply_text(translator.get_string("web_unavailable", language))
+        await reply_target.reply_text(_failure_text(translator, "web_unavailable", language))
         return
 
     chat_id = update.effective_chat.id
@@ -1719,7 +1729,7 @@ async def grounded_web_reply_handler(
             timeout=20,
         )
         if not bundle.items:
-            await reply_target.reply_text(translator.get_string("web_unavailable", language))
+            await reply_target.reply_text(_failure_text(translator, "web_unavailable", language))
             return
 
         # Phase 2: synthesis is a plain text-in/text-out chat over the clean web
@@ -1755,7 +1765,7 @@ async def grounded_web_reply_handler(
         answer_text = re.sub(r"<think>.*?</think>", "", result.text, flags=re.S | re.I).strip()
 
         if not answer_text:
-            await reply_target.reply_text(translator.get_string("web_unavailable", language))
+            await reply_target.reply_text(_failure_text(translator, "web_unavailable", language))
             return
 
         await _finalize_draft(context.bot, chat_id, draft_id, draft_task, answer_text)
@@ -1797,10 +1807,10 @@ async def grounded_web_reply_handler(
         await send_rich(update, message, link_preview_options=link_preview)
     except (ProviderError, ValueError) as exc:
         logger.warning("Grounded web reply failed type=%s", type(exc).__name__)
-        await reply_target.reply_text(translator.get_string("web_unavailable", language))
+        await reply_target.reply_text(_failure_text(translator, "web_unavailable", language))
     except Exception as exc:
         logger.error("Grounded web reply failed type=%s", type(exc).__name__)
-        await reply_target.reply_text(translator.get_string("web_unavailable", language))
+        await reply_target.reply_text(_failure_text(translator, "web_unavailable", language))
     finally:
         if not draft_task.done():
             draft_task.cancel()
@@ -1921,7 +1931,9 @@ async def agentic_web_reply_handler(
             # The model asked for the web and every search failed: do not pass an
             # answer from memory off as a checked one.
             if not answer_text or (answer.web_failed and not (answer.images or answer.files)):
-                await reply_target.reply_text(translator.get_string("web_unavailable", language))
+                await reply_target.reply_text(
+                    _failure_text(translator, "web_unavailable", language)
+                )
                 return
 
             await _finalize_draft(context.bot, chat_id, draft_id, draft_task, answer_text)
@@ -1978,10 +1990,10 @@ async def agentic_web_reply_handler(
             )
     except TimeoutError:
         logger.warning("Agentic web reply exceeded its deadline")
-        await reply_target.reply_text(translator.get_string("error_timeout", language))
+        await reply_target.reply_text(_failure_text(translator, "error_timeout", language))
     except Exception as exc:
         logger.error("Agentic web reply failed type=%s", type(exc).__name__)
-        await reply_target.reply_text(translator.get_string("web_unavailable", language))
+        await reply_target.reply_text(_failure_text(translator, "web_unavailable", language))
     finally:
         if not draft_task.done():
             draft_task.cancel()
@@ -1996,7 +2008,7 @@ async def agentic_web_reply_handler(
 # ---------------------------------------------------------------------------#
 async def _send_worker_error(update: Update, translator, key: str, lang: str) -> None:
     try:
-        await update.message.reply_text(translator.get_string(key, lang))
+        await update.message.reply_text(_failure_text(translator, key, lang))
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -2156,7 +2168,7 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
     photo = update.message.photo[-1]
     if photo.file_size and photo.file_size > _MAX_IMAGE_BYTES:
-        await update.message.reply_text(translator.get_string("error_generic", lang))
+        await update.message.reply_text(_failure_text(translator, "error_generic", lang))
         return
 
     try:
@@ -2169,7 +2181,7 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
         image_b64 = base64.b64encode(image_bytes).decode("ascii")
     except Exception as exc:
         logger.warning("Photo download failed type=%s", type(exc).__name__)
-        await update.message.reply_text(translator.get_string("error_generic", lang))
+        await update.message.reply_text(_failure_text(translator, "error_generic", lang))
         return
 
     caption = (update.message.caption or "").strip()
@@ -2250,7 +2262,7 @@ async def _accept_document(
     # the same handling as a photo, including the caption prompt.
     if _is_image_upload(document, payload):
         if len(payload) > _MAX_IMAGE_BYTES:
-            await update.message.reply_text(translator.get_string("error_generic", lang))
+            await update.message.reply_text(_failure_text(translator, "error_generic", lang))
             return
         await request_queue.put(
             1,
@@ -2950,6 +2962,14 @@ async def _best_effort_cleanup(label: str, operation) -> None:
 
 async def main_async() -> None:
     config.SETTINGS.validate(require_telegram=True)
+    ops_alerts.configure(
+        ops_alerts.AlertSettings(
+            command=ops_alerts.parse_command(config.SETTINGS.ops_alert_command),
+            cooldown_seconds=float(config.SETTINGS.ops_alert_cooldown_seconds),
+            spike_threshold=config.SETTINGS.ops_alert_error_threshold,
+            spike_window_seconds=float(config.SETTINGS.ops_alert_error_window_seconds),
+        )
+    )
     logger.info("Configuring inference client=%s", config.SETTINGS.llm_client)
     settings_path = Path(config.SETTINGS.user_settings_path).expanduser()
     settings_path.parent.mkdir(parents=True, exist_ok=True)

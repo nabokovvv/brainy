@@ -118,6 +118,12 @@ class Settings:
     # Where /feedback lands: the owner's DM and/or a channel the bot can post in.
     # Empty: no /feedback command at all.
     feedback_chat_ids: tuple[int, ...]
+    # Owner alerts (search quota, error bursts). A command that gets the message
+    # as its last argument, e.g. "hermes send -t telegram:-100123". Empty: off.
+    ops_alert_command: str
+    ops_alert_cooldown_seconds: int
+    ops_alert_error_threshold: int
+    ops_alert_error_window_seconds: int
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -235,6 +241,22 @@ class Settings:
             ).strip(),
             feedback_chat_ids=_env_chat_ids(
                 source.get("FEEDBACK_CHAT_ID"), name="FEEDBACK_CHAT_ID"
+            ),
+            ops_alert_command=(source.get("OPS_ALERT_COMMAND") or "").strip(),
+            ops_alert_cooldown_seconds=_env_int(
+                source.get("OPS_ALERT_COOLDOWN_SECONDS"),
+                default=1800,
+                name="OPS_ALERT_COOLDOWN_SECONDS",
+            ),
+            ops_alert_error_threshold=_env_int(
+                source.get("OPS_ALERT_ERROR_THRESHOLD"),
+                default=10,
+                name="OPS_ALERT_ERROR_THRESHOLD",
+            ),
+            ops_alert_error_window_seconds=_env_int(
+                source.get("OPS_ALERT_ERROR_WINDOW_SECONDS"),
+                default=600,
+                name="OPS_ALERT_ERROR_WINDOW_SECONDS",
             ),
         )
 
