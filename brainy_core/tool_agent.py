@@ -40,9 +40,11 @@ MAX_TOOL_STEPS = 2
 # and 1400 cut one in a live test, so it gets the room of the plain chat.
 MAX_TOOL_OUTPUT_TOKENS = 4096
 MAX_TOOL_OUTPUT_TOKENS_RETRY = 8000
-# The model may think twice and call the tool on both steps; 8000 is the largest
-# cap ChatRequest accepts and was measured to be enough for a 170-line script.
-MAX_FILE_OUTPUT_TOKENS = 8000
+# The file writer's own call. 8000 was too small: a reasoning model spent 5.7k
+# of it thinking and the file came out cut (call_logs 2026-12-12). 32k leaves
+# ~25k for the file itself (~80k characters of Cyrillic) and fits the 64k
+# output ceiling of the brainy-fast combo.
+MAX_FILE_OUTPUT_TOKENS = 32_768
 TOOL_DEADLINE_SECONDS = 60.0
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
@@ -100,7 +101,14 @@ _RESULT_BAD_NAME = "error: 'filename' and 'brief' must be non-empty text."
 MAX_FILES_PER_REPLY = 1
 MAX_BRIEF_CHARS = 1_200
 MAX_MATERIAL_CHARS = 80_000
-WRITER_DEADLINE_SECONDS = 90.0
+# A long file streams for minutes; what matters is that the model keeps
+# writing. The write fails after WRITER_IDLE_SECONDS of silence, and
+# WRITER_DEADLINE_SECONDS is only the outer bound for the whole file.
+WRITER_IDLE_SECONDS = 60.0
+WRITER_DEADLINE_SECONDS = 300.0
+# The preview is a Telegram draft updated every ~0.35 s; re-rendering a 100k
+# character text on every token would burn the event loop for nothing.
+_PREVIEW_INTERVAL_SECONDS = 0.5
 _FENCE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\s*\n(.*?)\n?```\s*$", re.S)
 
 # What the writer must produce, per format: the renderers expect markdown for the
@@ -176,11 +184,13 @@ class FileWriter:
         *,
         max_output_tokens: int = MAX_FILE_OUTPUT_TOKENS,
         deadline_seconds: float = WRITER_DEADLINE_SECONDS,
+        idle_seconds: float = WRITER_IDLE_SECONDS,
         llm_gate: asyncio.Semaphore | None = None,
     ) -> None:
         self._provider = provider
         self._max_output_tokens = max_output_tokens
         self._deadline = deadline_seconds
+        self._idle = min(idle_seconds, deadline_seconds)
         self._gate = llm_gate
 
     async def write(
@@ -213,20 +223,37 @@ class FileWriter:
             max_output_tokens=self._max_output_tokens,
             temperature=0.3,
         )
-        gate = self._gate if self._gate is not None else contextlib.nullcontext()
+        stream_long = getattr(self._provider, "stream_long", None)
+        # The shared gate serialises generation for every chat. A remote provider
+        # with a long-write lane does not need it, and holding it for the minutes
+        # a long file takes would stall the whole bot behind one file.
+        gate = (
+            self._gate
+            if self._gate is not None and not callable(stream_long)
+            else contextlib.nullcontext()
+        )
         async with gate:
             async with asyncio.timeout(self._deadline):
-                stream_chat = getattr(self._provider, "stream_chat", None)
-                if not callable(stream_chat):
-                    return await self._provider.chat(request)
-                stream = cast(AsyncIterator[ChatStreamEvent], stream_chat(request))
+                if callable(stream_long):
+                    stream = cast(
+                        AsyncIterator[ChatStreamEvent],
+                        stream_long(request, idle_seconds=self._idle, total_seconds=self._deadline),
+                    )
+                else:
+                    stream_chat = getattr(self._provider, "stream_chat", None)
+                    if not callable(stream_chat):
+                        return await self._provider.chat(request)
+                    stream = cast(AsyncIterator[ChatStreamEvent], stream_chat(request))
                 result: ChatResult | None = None
-                written = ""
+                parts: list[str] = []
+                shown_at = 0.0
                 async for event in stream:
                     if event.delta:
-                        written += event.delta
-                        if on_text is not None:
-                            on_text(written)
+                        parts.append(event.delta)
+                        now = time.monotonic()
+                        if on_text is not None and now - shown_at >= _PREVIEW_INTERVAL_SECONDS:
+                            shown_at = now
+                            on_text("".join(parts))
                     elif event.result is not None:
                         result = event.result
         if result is None:

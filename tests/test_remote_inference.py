@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from brainy_core import (
     ChatRequest,
     ProviderRequestError,
     ProviderResponseError,
+    ProviderTimeoutError,
     ProviderUnavailableError,
     ToolCall,
     ToolSpec,
@@ -451,3 +453,140 @@ async def _no_sleep() -> None:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _sse(*parts: str) -> bytes:
+    body = b"".join(
+        b'data: {"choices":[{"delta":{"content":' + json.dumps(p).encode() + b"}}]}\n\n"
+        for p in parts
+    )
+    return body + b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+
+class LongStreamTests(unittest.IsolatedAsyncioTestCase):
+    def _provider(self, client: httpx.AsyncClient, tmp: str) -> OpenAICompatibleRemoteProvider:
+        return OpenAICompatibleRemoteProvider(
+            provider_name="omnirouter",
+            base_url="http://127.0.0.1:20131/v1",
+            api_key="test-key",
+            model="brainy-chat",
+            client=client,
+            timeout_seconds=1,
+            budget=DailyRequestBudget(Path(tmp) / "budget.json", provider="omnirouter", limit=50),
+        )
+
+    async def test_a_long_stream_outlives_the_request_timeout_while_chunks_keep_coming(
+        self,
+    ) -> None:
+        async def slow_body():
+            for index in range(6):
+                await asyncio.sleep(0.3)  # 1.8 s in total, the request timeout is 1 s
+                yield (
+                    b'data: {"choices":[{"delta":{"content":"p' + str(index).encode() + b'"}}]}\n\n'
+                )
+            yield b"data: [DONE]\n\n"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=slow_body(), request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                provider = self._provider(client, tmp)
+                with self.assertRaises(ProviderTimeoutError):
+                    _ = [event async for event in provider.stream_chat(_request())]
+                events = [
+                    event
+                    async for event in provider.stream_long(
+                        _request(), idle_seconds=1, total_seconds=10
+                    )
+                ]
+        self.assertEqual(events[-1].result.text, "p0p1p2p3p4p5")
+
+    async def test_a_long_stream_fails_on_silence_long_before_its_outer_bound(self) -> None:
+        async def stalls():
+            yield b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+            await asyncio.sleep(30)
+            yield b"data: [DONE]\n\n"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=stalls(), request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                provider = self._provider(client, tmp)
+                started = asyncio.get_running_loop().time()
+                with self.assertRaises(ProviderTimeoutError):
+                    _ = [
+                        event
+                        async for event in provider.stream_long(
+                            _request(), idle_seconds=0.3, total_seconds=20
+                        )
+                    ]
+                self.assertLess(asyncio.get_running_loop().time() - started, 3)
+
+    async def test_a_long_stream_that_never_starts_fails_on_the_idle_bound(self) -> None:
+        async def silent():
+            await asyncio.sleep(30)
+            yield b"data: [DONE]\n\n"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=silent(), request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                provider = self._provider(client, tmp)
+                started = asyncio.get_running_loop().time()
+                with self.assertRaises(ProviderTimeoutError):
+                    _ = [
+                        event
+                        async for event in provider.stream_long(
+                            _request(), idle_seconds=0.3, total_seconds=20
+                        )
+                    ]
+                self.assertLess(asyncio.get_running_loop().time() - started, 3)
+
+    async def test_the_long_stream_still_has_an_outer_bound(self) -> None:
+        async def endless():
+            while True:
+                await asyncio.sleep(0.05)
+                yield b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=endless(), request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                provider = self._provider(client, tmp)
+                with self.assertRaises(ProviderTimeoutError):
+                    _ = [
+                        event
+                        async for event in provider.stream_long(
+                            _request(), idle_seconds=0.5, total_seconds=0.5
+                        )
+                    ]
+
+    async def test_the_long_stream_accepts_more_than_the_ordinary_byte_cap(self) -> None:
+        chunk = "я" * 4000
+        body = _sse(*([chunk] * 300))  # ~2.4 MB of SSE
+        self.assertGreater(len(body), 2 * 1024 * 1024)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body, request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                provider = self._provider(client, tmp)
+                with self.assertRaises(ProviderResponseError):
+                    _ = [event async for event in provider.stream_chat(_request())]
+                events = [
+                    event
+                    async for event in provider.stream_long(
+                        _request(), idle_seconds=5, total_seconds=10
+                    )
+                ]
+        self.assertEqual(len(events[-1].result.text), 4000 * 300)
+
+    def test_a_request_may_ask_for_a_32k_answer_but_not_more(self) -> None:
+        ChatRequest(messages=(ChatMessage("user", "x"),), max_output_tokens=32_768)
+        with self.assertRaises(ValueError):
+            ChatRequest(messages=(ChatMessage("user", "x"),), max_output_tokens=32_769)

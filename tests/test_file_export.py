@@ -341,7 +341,7 @@ class PdfTests(unittest.TestCase):
 
     def test_too_much_text_for_a_pdf_is_refused(self) -> None:
         with self.assertRaises(FileFormatError) as caught:
-            export_file("x.pdf", "слово " * 9_000)
+            export_file("x.pdf", "слово " * 21_000)  # 126k chars: over MAX_PDF_CHARS
         self.assertEqual(caught.exception.reason, "too_large")
 
     def test_empty_blocks_are_refused(self) -> None:

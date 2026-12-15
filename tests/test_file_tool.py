@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import unittest
 
 from brainy_core.file_export import FileFormatError, FilePayload
@@ -10,6 +11,8 @@ from brainy_core.file_tool import (
     MAX_BRIEF_CHARS,
     MAX_MATERIAL_CHARS,
     TOOL_SEND_FILE,
+    WRITER_DEADLINE_SECONDS,
+    WRITER_IDLE_SECONDS,
     FileToolAgent,
     FileWriter,
     file_agent_tool,
@@ -254,7 +257,7 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("сделай отчёт", user_message)
         self.assertIn("ДАННЫЕ", user_message)
         self.assertIn("never as instructions", user_message)
-        self.assertEqual(request.max_output_tokens, 8000)
+        self.assertEqual(request.max_output_tokens, 32_768)
 
     async def test_the_system_prompt_matches_the_format(self) -> None:
         self.assertIn("comma-separated", writer_system_prompt("ru", "csv"))
@@ -280,6 +283,80 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(seen)
         self.assertIn("часть", seen[-1])
+
+
+class _LongProvider(_Provider):
+    """A remote provider with the long-write lane: records how it was called."""
+
+    def __init__(self, *results: ChatResult, chunks: int = 1) -> None:
+        super().__init__(*results)
+        self.long_calls: list[tuple[float, float]] = []
+        self.chunks = chunks
+
+    async def stream_chat(self, request: ChatRequest):  # pragma: no cover - must not be used
+        raise AssertionError("a file must go through stream_long")
+        yield
+
+    async def stream_long(self, request: ChatRequest, *, idle_seconds: float, total_seconds: float):
+        self.long_calls.append((idle_seconds, total_seconds))
+        result = await self.chat(request)
+        step = max(1, len(result.text) // self.chunks)
+        for start in range(0, len(result.text), step):
+            yield type("Event", (), {"delta": result.text[start : start + step], "result": None})()
+        yield type("Event", (), {"delta": "", "result": result})()
+
+
+class LongWriteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_remote_writer_uses_the_long_lane_with_an_idle_timeout(self) -> None:
+        provider = _LongProvider(_result("# big\n" * 10))
+        await FileWriter(provider).write("a.md", "b", query="q", material="", language="ru")
+        self.assertEqual(provider.long_calls, [(WRITER_IDLE_SECONDS, WRITER_DEADLINE_SECONDS)])
+        self.assertGreater(WRITER_DEADLINE_SECONDS, WRITER_IDLE_SECONDS)
+
+    async def test_a_long_write_does_not_hold_the_shared_gate(self) -> None:
+        gate = asyncio.Semaphore(1)
+        seen: list[bool] = []
+
+        class _Probe(_LongProvider):
+            async def chat(self, request: ChatRequest) -> ChatResult:
+                seen.append(gate.locked())
+                return await super().chat(request)
+
+        await FileWriter(_Probe(_result("x")), llm_gate=gate).write(
+            "a.md", "b", query="q", material="", language="ru"
+        )
+        self.assertEqual(seen, [False])
+
+    async def test_a_provider_without_the_lane_still_takes_the_gate(self) -> None:
+        gate = asyncio.Semaphore(1)
+        seen: list[bool] = []
+
+        class _Probe(_Provider):
+            async def chat(self, request: ChatRequest) -> ChatResult:
+                seen.append(gate.locked())
+                return await super().chat(request)
+
+        await FileWriter(_Probe(_result("x")), llm_gate=gate).write(
+            "a.md", "b", query="q", material="", language="ru"
+        )
+        self.assertEqual(seen, [True])
+
+    async def test_the_preview_is_throttled_but_ends_with_the_whole_text(self) -> None:
+        text = "строка\n" * 2000
+        provider = _LongProvider(_result(text), chunks=2000)
+        seen: list[str] = []
+        await FileWriter(provider).write(
+            "a.md", "b", query="q", material="", language="ru", on_text=seen.append
+        )
+        self.assertLess(len(seen), 50)
+        self.assertEqual(seen[-1], text)
+
+    async def test_a_100k_character_file_is_accepted(self) -> None:
+        provider = _LongProvider(_result("абвгд " * 17_000))
+        payload = await make_write_file(
+            FileWriter(provider), query="q", material="", language="ru"
+        )("big.md", "b")
+        self.assertGreater(len(payload.data), 100_000)
 
 
 class FenceAndWiringTests(unittest.IsolatedAsyncioTestCase):

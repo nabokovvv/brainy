@@ -77,7 +77,12 @@ from brainy_core.providers import (
 )
 from brainy_core.assistant_prompt import build_system_prompt, tool_rules
 from brainy_core.file_export import FilePayload
-from brainy_core.file_tool import FileWriter, file_agent_tool, make_write_file
+from brainy_core.file_tool import (
+    WRITER_DEADLINE_SECONDS,
+    FileWriter,
+    file_agent_tool,
+    make_write_file,
+)
 from brainy_core.image_tool import image_agent_tool
 from brainy_core.tool_agent import AgentReply, ToolAgent
 from brainy_core.images import (
@@ -1819,6 +1824,9 @@ async def grounded_web_reply_handler(
 
 # Whole-question budget for the tool loop: several model calls plus searches.
 _AGENT_DEADLINE_SECONDS = 90
+# ...plus the file writer's own bound when the file tool is offered: a long file
+# streams for minutes and must not be cut by the search budget.
+_AGENT_FILE_EXTRA_SECONDS = WRITER_DEADLINE_SECONDS
 _AGENT_SOURCE_LIMIT = 3
 _AGENT_PROGRESS_KEYS = {
     PROGRESS_SEARCH: "web_progress_searching",
@@ -1898,7 +1906,8 @@ async def agentic_web_reply_handler(
         started_at = time.perf_counter()
         answer = None
         try:
-            async with asyncio.timeout(_AGENT_DEADLINE_SECONDS):
+            deadline = _AGENT_DEADLINE_SECONDS + (_AGENT_FILE_EXTRA_SECONDS if can_send_file else 0)
+            async with asyncio.timeout(deadline):
                 answer = await agent.run(
                     query,
                     language,

@@ -37,6 +37,10 @@ from brainy_core.inference import (
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 _RETRYABLE_STATUSES = {429, 502, 503, 504}
+_MAX_STREAM_BYTES = 2 * 1024 * 1024
+# A long file is ~100k characters, but some backends send one SSE event per
+# token with a full JSON envelope (~15 bytes of framing per token, measured).
+_MAX_LONG_STREAM_BYTES = 16 * 1024 * 1024
 
 
 class DailyRequestBudget:
@@ -204,6 +208,9 @@ class OpenAICompatibleRemoteProvider:
         self._timeout_seconds = float(timeout_seconds)
         self._timeout = httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 5.0))
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        # Long writes (a whole file) get their own single lane: holding the
+        # ordinary slot for minutes would stall every other chat behind one file.
+        self._long_semaphore = asyncio.Semaphore(1)
         self._retry = retry_policy
         self._sleep = sleep
         self._jitter = jitter
@@ -230,6 +237,53 @@ class OpenAICompatibleRemoteProvider:
         return _chat_result(data, self._model, (time.monotonic() - started) * 1000)
 
     async def stream_chat(self, request: ChatRequest) -> AsyncIterator[ChatStreamEvent]:
+        async for event in self._stream(
+            request,
+            total_seconds=self._timeout_seconds,
+            timeout=self._timeout,
+            semaphore=self._semaphore,
+            max_bytes=_MAX_STREAM_BYTES,
+            idle_seconds=None,
+        ):
+            yield event
+
+    async def stream_long(
+        self,
+        request: ChatRequest,
+        *,
+        idle_seconds: float,
+        total_seconds: float,
+    ) -> AsyncIterator[ChatStreamEvent]:
+        """Stream a long answer: fails on ``idle_seconds`` of silence, not on its length.
+
+        The ordinary ``stream_chat`` bounds the whole answer by the request timeout,
+        which cuts a long file mid-way while the model is still writing. Here the
+        read timeout is the gap between chunks and ``total_seconds`` is only an
+        outer bound, and the request runs in its own lane.
+        """
+
+        if not 0 < idle_seconds <= total_seconds:
+            raise ValueError("idle_seconds must be positive and at most total_seconds")
+        async for event in self._stream(
+            request,
+            total_seconds=total_seconds,
+            timeout=httpx.Timeout(idle_seconds, connect=min(idle_seconds, 5.0)),
+            semaphore=self._long_semaphore,
+            max_bytes=_MAX_LONG_STREAM_BYTES,
+            idle_seconds=idle_seconds,
+        ):
+            yield event
+
+    async def _stream(
+        self,
+        request: ChatRequest,
+        *,
+        total_seconds: float,
+        timeout: httpx.Timeout,
+        semaphore: asyncio.Semaphore,
+        max_bytes: int,
+        idle_seconds: float | None,
+    ) -> AsyncIterator[ChatStreamEvent]:
         self._reserve()
         text_parts: list[str] = []
         tool_parts: dict[int, dict[str, str]] = {}
@@ -238,35 +292,45 @@ class OpenAICompatibleRemoteProvider:
         await self._rate_budget.acquire()
         started = time.monotonic()
         try:
-            async with asyncio.timeout(self._timeout_seconds):
-                async with self._semaphore:
+            async with asyncio.timeout(total_seconds):
+                async with semaphore:
                     response = await self._request_with_retry(
-                        self._payload(request, stream=True), stream=True
+                        self._payload(request, stream=True), stream=True, timeout=timeout
                     )
                     try:
                         size = 0
-                        async for line in response.aiter_lines():
-                            size += len(line.encode("utf-8")) + 1
-                            if size > 2 * 1024 * 1024:
-                                raise ProviderResponseError(self._model.provider)
-                            if not line or line.startswith(":"):
-                                continue
-                            if not line.startswith("data:"):
-                                raise ProviderResponseError(self._model.provider)
-                            raw = line[5:].strip()
-                            if raw == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(raw)
-                            except ValueError:
-                                raise ProviderResponseError(self._model.provider) from None
-                            delta, chunk_finish, chunk_model = _stream_fields(chunk)
-                            _merge_tool_call_deltas(chunk, tool_parts)
-                            response_model = chunk_model or response_model
-                            finish_reason = chunk_finish or finish_reason
-                            if delta:
-                                text_parts.append(delta)
-                                yield ChatStreamEvent(delta=delta)
+                        # The idle bound is enforced here, not only by the HTTP read
+                        # timeout: only data events count, so SSE keep-alive comments
+                        # cannot hold a long write open once the model stops writing.
+                        idle = asyncio.timeout(None)
+                        loop = asyncio.get_running_loop()
+                        async with idle:
+                            if idle_seconds is not None:
+                                idle.reschedule(loop.time() + idle_seconds)
+                            async for line in response.aiter_lines():
+                                size += len(line.encode("utf-8")) + 1
+                                if size > max_bytes:
+                                    raise ProviderResponseError(self._model.provider)
+                                if not line or line.startswith(":"):
+                                    continue
+                                if not line.startswith("data:"):
+                                    raise ProviderResponseError(self._model.provider)
+                                if idle_seconds is not None:
+                                    idle.reschedule(loop.time() + idle_seconds)
+                                raw = line[5:].strip()
+                                if raw == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(raw)
+                                except ValueError:
+                                    raise ProviderResponseError(self._model.provider) from None
+                                delta, chunk_finish, chunk_model = _stream_fields(chunk)
+                                _merge_tool_call_deltas(chunk, tool_parts)
+                                response_model = chunk_model or response_model
+                                finish_reason = chunk_finish or finish_reason
+                                if delta:
+                                    text_parts.append(delta)
+                                    yield ChatStreamEvent(delta=delta)
                     finally:
                         await response.aclose()
         except TimeoutError:
@@ -356,7 +420,7 @@ class OpenAICompatibleRemoteProvider:
         return payload
 
     async def _request_with_retry(
-        self, payload: Mapping[str, Any], *, stream: bool
+        self, payload: Mapping[str, Any], *, stream: bool, timeout: httpx.Timeout | None = None
     ) -> httpx.Response:
         for attempt in range(self._retry.max_attempts):
             try:
@@ -366,7 +430,7 @@ class OpenAICompatibleRemoteProvider:
                     f"{self._base_url}/chat/completions",
                     headers=self._headers,
                     json=payload,
-                    timeout=self._timeout,
+                    timeout=timeout or self._timeout,
                 )
                 response = await client.send(
                     request,
@@ -427,7 +491,7 @@ def _raise_status(provider: str, response: httpx.Response) -> None:
 
 
 def _json_object(response: httpx.Response) -> Mapping[str, Any]:
-    if len(response.content) > 2 * 1024 * 1024:
+    if len(response.content) > _MAX_STREAM_BYTES:
         raise ProviderResponseError("remote")
     try:
         data = response.json()

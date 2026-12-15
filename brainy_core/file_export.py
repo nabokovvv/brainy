@@ -39,9 +39,9 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-MAX_FILE_CHARS = 60_000
+MAX_FILE_CHARS = 150_000
 MAX_FILE_BYTES = 20 * 1024 * 1024
-MAX_PDF_CHARS = 40_000
+MAX_PDF_CHARS = 120_000
 MAX_TABLE_COLUMNS = 40
 MAX_TABLE_ROWS = 1_000
 MAX_XLSX_ROWS = 1_000

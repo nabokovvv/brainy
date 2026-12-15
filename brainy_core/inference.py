@@ -122,6 +122,11 @@ class ChatMessage:
         object.__setattr__(self, "tool_calls", tool_calls)
 
 
+# A file the model writes is the longest output the bot asks for (a whole
+# document or script in one reply); every other request stays far below this.
+MAX_REQUEST_OUTPUT_TOKENS = 32_768
+
+
 @dataclass(frozen=True)
 class ChatRequest:
     """A bounded, provider-neutral chat generation request."""
@@ -147,9 +152,11 @@ class ChatRequest:
         if (
             isinstance(self.max_output_tokens, bool)
             or not isinstance(self.max_output_tokens, int)
-            or not 1 <= self.max_output_tokens <= 8192
+            or not 1 <= self.max_output_tokens <= MAX_REQUEST_OUTPUT_TOKENS
         ):
-            raise ValueError("max_output_tokens must be between 1 and 8192.")
+            raise ValueError(
+                f"max_output_tokens must be between 1 and {MAX_REQUEST_OUTPUT_TOKENS}."
+            )
         if (
             isinstance(self.temperature, bool)
             or not isinstance(self.temperature, (int, float))

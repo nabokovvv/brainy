@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from brainy_core.tool_agent import MAX_FILE_OUTPUT_TOKENS
 from brainy_core import (
     ChatMessage,
     ChatResult,
@@ -1123,6 +1124,29 @@ class AgenticWebReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.message.replies, ["web_unavailable:en"])
         self.assertEqual(self.sent, [])
 
+    async def test_a_file_request_gets_the_writer_time_on_top_of_the_search_budget(self) -> None:
+        # A long file streams for minutes; the search budget alone would cut it.
+        class SlowFileAgent:
+            async def run(self, *args: object, **kwargs: object):
+                await asyncio.sleep(0.15)
+                return _agent_answer("Готово")
+
+        with (
+            patch.object(bot, "_AGENT_DEADLINE_SECONDS", 0.05),
+            patch.object(bot, "_AGENT_FILE_EXTRA_SECONDS", 1.0),
+        ):
+            context = self._context(
+                SlowFileAgent(), inference_provider=_FileProvider(), file_output_enabled=True
+            )
+            self.update.effective_user = SimpleNamespace(id=7, is_bot=False)
+            await self._run(context)
+            self.assertEqual(self.message.replies, [])
+            self.assertTrue(self.sent[0][0].startswith("Готово"))
+
+            self.sent.clear()
+            await self._run(self._context(SlowFileAgent()))
+            self.assertEqual(self.message.replies, ["error_timeout:en"])
+
     async def test_worker_sends_web_requests_to_the_agentic_handler(self) -> None:
         queue = StablePriorityQueue(maxsize=1)
         called = asyncio.Event()
@@ -1884,7 +1908,7 @@ class FileToolReplyTests(unittest.IsolatedAsyncioTestCase):
 
         writer_request = provider.requests[1]
         self.assertEqual(writer_request.tools, ())
-        self.assertEqual(writer_request.max_output_tokens, 8000)
+        self.assertEqual(writer_request.max_output_tokens, MAX_FILE_OUTPUT_TOKENS)
         self.assertIn("report.md", writer_request.messages[-1].content)
         self.assertIn("quarterly report", writer_request.messages[-1].content)
         # The file's bytes are what the writer produced, wrapped in markdown.
