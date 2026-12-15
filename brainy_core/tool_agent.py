@@ -54,6 +54,13 @@ class AgentArtifacts:
 
     images: list = field(default_factory=list)
     files: list = field(default_factory=list)
+    # Things a tool put in front of the user by itself (a reminder card): the
+    # turn is not empty even when the model's closing sentence is.
+    cards: list = field(default_factory=list)
+
+    @property
+    def any(self) -> bool:
+        return bool(self.images or self.files or self.cards)
 
 
 ToolHandler = Callable[
@@ -84,6 +91,8 @@ class AgentReply:
     tool_calls: int = 0
     # The model stopped at the output cap: the text is cut mid-way.
     truncated: bool = False
+    # Cards a tool showed the user itself (a reminder to confirm).
+    cards: int = 0
 
 
 def parse_arguments(call: ToolCall, required: Sequence[str]) -> tuple[dict[str, object], str]:
@@ -170,14 +179,14 @@ class ToolAgent:
                     # answering with nothing on a request the model did handle.
                     result = await self._complete(messages, on_text, self._retry_output_tokens)
             except ProviderResponseError:
-                if not (bag.images or bag.files):
+                if not bag.any:
                     raise
                 # Only the closing sentence came back empty (a live gemma4:e2b did
                 # this after every picture): the artefacts are handed over below.
                 break
             if not result.tool_calls:
                 text = result.text.strip()
-                if not text and not (bag.images or bag.files):
+                if not text and not bag.any:
                     raise ProviderResponseError(result.model.provider)
                 return AgentReply(
                     text=text,
@@ -187,6 +196,7 @@ class ToolAgent:
                     latency_ms=(asyncio.get_running_loop().time() - started) * 1000,
                     tool_calls=calls,
                     truncated=result.finish_reason == "length",
+                    cards=len(bag.cards),
                 )
             messages.append(
                 ChatMessage(role="assistant", content=result.text, tool_calls=result.tool_calls)
@@ -195,7 +205,7 @@ class ToolAgent:
                 calls += 1
                 output = await self._run_tool(call, bag, on_progress)
                 messages.append(ChatMessage(role="tool", content=output, tool_call_id=call.id))
-        if bag.images or bag.files:
+        if bag.any:
             # The model kept asking for a tool and never wrote a sentence, but the
             # artefacts exist and cost quota: hand them over rather than throw
             # them away with the missing text.
@@ -206,6 +216,7 @@ class ToolAgent:
                 model_name=self._provider.model.name,
                 latency_ms=(asyncio.get_running_loop().time() - started) * 1000,
                 tool_calls=calls,
+                cards=len(bag.cards),
             )
         # The model asked for a tool on every allowed step and never answered.
         raise ProviderResponseError(self._provider.model.provider)

@@ -12,8 +12,10 @@ import time
 import zipfile
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 import telegram.error
@@ -129,6 +131,27 @@ from brainy_core.access import (
     find_codes,
     normalize_code,
 )
+from brainy_core.task_tool import (
+    PROPOSE_LIMIT,
+    PROPOSE_SHOWN,
+    ReminderDraft,
+    reminder_agent_tool,
+    reminder_rule,
+)
+from brainy_core.tasks import (
+    KIND_REMINDER,
+    PAUSE_ACCESS,
+    PAUSE_USER,
+    REPEAT_ONCE,
+    STATUS_PAUSED,
+    AsyncTaskStore,
+    Task,
+    TaskBlocked,
+    TaskRunner,
+    TaskStore,
+)
+from brainy_core.tasks import LIMITS as TASK_LIMITS
+from brainy_core.tasks import describe as describe_task
 from utils import strip_think
 
 # ---------------------------------------------------------------------------#
@@ -176,6 +199,19 @@ ACTION_ACCESS_ENTER = "ACTION_ACCESS_ENTER"
 ACTION_ACCESS_FREE = "ACTION_ACCESS_FREE"
 # Not "ACTION_FEEDBACK_...": that prefix is the 👍/👎 vote and would be parsed as one.
 ACTION_WRITE_FEEDBACK = "ACTION_WRITE_FEEDBACK"
+# Reminders. None of these may start with "ACTION_FEEDBACK_" (the vote parser).
+ACTION_TASKS_OPEN = "TASKS_OPEN"
+ACTION_TASK_CREATE = "TASK_OK_"
+ACTION_TASK_CANCEL = "TASK_NO_"
+ACTION_TASK_PAUSE = "TASK_PAUSE_"
+ACTION_TASK_RESUME = "TASK_RESUME_"
+ACTION_TASK_DELETE = "TASK_DEL_"
+# The button under a repeating reminder that has just arrived.
+ACTION_TASK_OFF = "TASK_OFF_"
+# A card nobody pressed stops working after this long; it never touched the disk.
+_TASK_DRAFT_SECONDS = 15 * 60
+_TASK_MAX_DRAFTS = 3
+_TASKS_TICK_SECONDS = 20
 _FEEDBACK_MAX_CHARS = 3_000
 _FEEDBACK_PROMPT_SECONDS = 15 * 60
 # Per chat: enough for a real conversation with the developer, not a flood of DMs.
@@ -538,6 +574,16 @@ def get_settings_keyboard(context: ContextTypes.DEFAULT_TYPE, lang: str) -> Inli
             )
         ],
     ]
+    if _tasks_store(context) is not None:
+        rows = [
+            *rows,
+            [
+                InlineKeyboardButton(
+                    translator.get_string("settings_tasks_button", lang),
+                    callback_data=ACTION_TASKS_OPEN,
+                )
+            ],
+        ]
     if _feedback_targets(context):
         rows = [
             *rows,
@@ -884,6 +930,13 @@ async def _redeem_code(
     limiter.reset(chat_id)
     context.chat_data["paid_until"] = until
     context.chat_data["access_checked_at"] = time.time()
+    tasks = _tasks_store(context)
+    if tasks is not None:
+        # Reminders that were paused when the access ran out start again at once.
+        try:
+            await tasks.call("resume_chat", chat_id, PAUSE_ACCESS, now=time.time())
+        except Exception as exc:
+            logger.error("Task resume failed type=%s", type(exc).__name__)
     logger.info("Access code redeemed chat=%s", chat_id)
     await context.bot.send_message(
         chat_id=chat_id,
@@ -919,6 +972,336 @@ async def settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         text=translator.get_string("settings_title", lang),
         reply_markup=get_settings_keyboard(context, lang),
     )
+
+
+# ---------------------------------------------------------------------------#
+#                         Reminders (scheduled tasks)                        #
+# ---------------------------------------------------------------------------#
+def _tasks_store(context: ContextTypes.DEFAULT_TYPE):
+    return context.application.bot_data.get("tasks_store")
+
+
+async def _task_timezone(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> str:
+    """The chat's zone, read from the store once and kept with the chat."""
+
+    if "task_tz" not in context.chat_data:
+        context.chat_data["task_tz"] = await _tasks_store(context).call("get_tz", chat_id)
+    return context.chat_data["task_tz"]
+
+
+def _task_phrase(context: ContextTypes.DEFAULT_TYPE, lang: str):
+    translator = context.application.bot_data["translator"]
+    return lambda key, **values: translator.get_string(key, lang, **values)
+
+
+def _task_card_text(
+    context: ContextTypes.DEFAULT_TYPE, lang: str, key: str, draft: ReminderDraft
+) -> str:
+    phrase = _task_phrase(context, lang)
+    now = time.time()
+    text = phrase(
+        key, text=draft.text, when=describe_task(draft.schedule, draft.tz, phrase, now=now)
+    )
+    if draft.tz:
+        # The user's own clock, so a wrongly guessed zone is caught before Create.
+        local = datetime.fromtimestamp(now, ZoneInfo(draft.tz))
+        text += "\n" + phrase("task_card_clock", time=f"{local:%H:%M}", tz=draft.tz)
+    return text
+
+
+def _task_drafts(context: ContextTypes.DEFAULT_TYPE) -> dict[str, tuple[ReminderDraft, float]]:
+    drafts = context.chat_data.setdefault("task_drafts", {})
+    now = time.time()
+    for key in [key for key, (_, made) in drafts.items() if now - made > _TASK_DRAFT_SECONDS]:
+        del drafts[key]
+    return drafts
+
+
+async def _reminder_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, lang: str):
+    """The schedule_reminder tool for this request and its prompt rule, or ``(None, "")``."""
+
+    store = _tasks_store(context)
+    if store is None or not _has_full_access(context):
+        return None, ""
+    chat_id = update.effective_chat.id
+    try:
+        known_tz = await _task_timezone(context, chat_id)
+    except Exception as exc:
+        logger.error("Task zone lookup failed type=%s", type(exc).__name__)
+        return None, ""
+
+    async def propose(draft: ReminderDraft) -> str:
+        if await store.call("count", chat_id, KIND_REMINDER) >= TASK_LIMITS[KIND_REMINDER]:
+            return PROPOSE_LIMIT
+        drafts = _task_drafts(context)
+        while len(drafts) >= _TASK_MAX_DRAFTS:
+            del drafts[next(iter(drafts))]
+        draft_id = uuid.uuid4().hex[:12]
+        drafts[draft_id] = (draft, time.time())
+        translator = context.application.bot_data["translator"]
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        translator.get_string("task_button_create", lang),
+                        callback_data=f"{ACTION_TASK_CREATE}{draft_id}",
+                    ),
+                    InlineKeyboardButton(
+                        translator.get_string("task_button_cancel", lang),
+                        callback_data=f"{ACTION_TASK_CANCEL}{draft_id}",
+                    ),
+                ]
+            ]
+        )
+        await _send_with_retry(
+            lambda: context.bot.send_message(
+                chat_id=chat_id,
+                text=_task_card_text(context, lang, "task_card", draft),
+                reply_markup=keyboard,
+            )
+        )
+        return PROPOSE_SHOWN
+
+    local = datetime.fromtimestamp(time.time(), ZoneInfo(known_tz or "UTC"))
+    return (
+        reminder_agent_tool(propose, known_tz=known_tz),
+        reminder_rule(known_tz, f"{local:%Y-%m-%d %H:%M, %A}"),
+    )
+
+
+async def _tasks_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: str):
+    """The /tasks message: every reminder with its pause and delete buttons."""
+
+    translator = context.application.bot_data["translator"]
+    phrase = _task_phrase(context, lang)
+    tasks = await _tasks_store(context).call("list", chat_id)
+    rows: list[list[InlineKeyboardButton]] = []
+    if not tasks:
+        text = translator.get_string("task_list_empty", lang)
+    else:
+        now = time.time()
+        lines = [
+            translator.get_string(
+                "task_list_title", lang, count=len(tasks), limit=TASK_LIMITS[KIND_REMINDER]
+            )
+        ]
+        for number, task in enumerate(tasks, start=1):
+            paused = task.status == STATUS_PAUSED
+            mark = ("🔒 " if task.pause_reason == PAUSE_ACCESS else "⏸ ") if paused else ""
+            shown = task.text if len(task.text) <= 80 else task.text[:79] + "…"
+            when = describe_task(task.schedule, task.tz, phrase, now=now)
+            lines.append(f"\n{number}. {mark}{shown}\n     {when}")
+            toggle = (
+                InlineKeyboardButton(f"▶️ {number}", callback_data=f"{ACTION_TASK_RESUME}{task.id}")
+                if paused
+                else InlineKeyboardButton(
+                    f"⏸ {number}", callback_data=f"{ACTION_TASK_PAUSE}{task.id}"
+                )
+            )
+            rows.append(
+                [
+                    toggle,
+                    InlineKeyboardButton(
+                        f"🗑 {number}", callback_data=f"{ACTION_TASK_DELETE}{task.id}"
+                    ),
+                ]
+            )
+        lines.append("\n" + translator.get_string("task_list_hint", lang))
+        text = "\n".join(lines)
+    rows.append(_back_row(translator, lang))
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/tasks: the chat's reminders in one message."""
+
+    chat_id = update.effective_chat.id
+    await _ensure_settings_loaded(context, chat_id)
+    lang = context.chat_data.get("language", "en")
+    translator = context.application.bot_data["translator"]
+    # Without access nothing new can be set, but what the chat already stored
+    # stays visible and deletable: it is the user's own text.
+    if not _has_full_access(context) and not await _tasks_store(context).call("list", chat_id):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=translator.get_string("access_locked", lang),
+            reply_markup=get_access_keyboard(translator, lang),
+        )
+        return
+    text, keyboard = await _tasks_view(context, chat_id, lang)
+    await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
+
+
+async def _handle_task_callback(
+    query, context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: str, action: str
+) -> None:
+    translator = context.application.bot_data["translator"]
+    store = _tasks_store(context)
+    if store is None:
+        await query.answer()
+        return
+    # An old card or list must not work around the gate: creating and resuming
+    # need access. Looking, pausing and deleting never do.
+    if not _has_full_access(context) and action.startswith(
+        (ACTION_TASK_CREATE, ACTION_TASK_RESUME)
+    ):
+        await query.answer(text=translator.get_string("access_locked", lang), show_alert=True)
+        return
+
+    async def redraw() -> None:
+        text, keyboard = await _tasks_view(context, chat_id, lang)
+        try:
+            await query.edit_message_text(text=text, reply_markup=keyboard)
+        except BadRequest:
+            pass
+
+    if action == ACTION_TASKS_OPEN:
+        await query.answer()
+        await redraw()
+        return
+
+    if action.startswith((ACTION_TASK_CREATE, ACTION_TASK_CANCEL)):
+        create = action.startswith(ACTION_TASK_CREATE)
+        draft_id = action[len(ACTION_TASK_CREATE if create else ACTION_TASK_CANCEL) :]
+        entry = _task_drafts(context).pop(draft_id, None)
+        if entry is None:
+            await query.answer(text=translator.get_string("task_expired", lang), show_alert=True)
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except BadRequest:
+                pass
+            return
+        draft = entry[0]
+        if not create:
+            await query.answer()
+            await query.edit_message_text(text=translator.get_string("task_cancelled", lang))
+            return
+        now = time.time()
+        task = await store.call(
+            "add", chat_id, KIND_REMINDER, draft.text, draft.schedule, draft.tz, lang, now=now
+        )
+        if task is None:
+            late = draft.schedule.repeat == REPEAT_ONCE and draft.schedule.at <= now
+            await query.answer(
+                text=translator.get_string(
+                    "task_expired" if late else "task_limit",
+                    lang,
+                    limit=TASK_LIMITS[KIND_REMINDER],
+                ),
+                show_alert=True,
+            )
+            return
+        if draft.tz and draft.tz != context.chat_data.get("task_tz"):
+            await store.call("set_tz", chat_id, draft.tz, now=now)
+            context.chat_data["task_tz"] = draft.tz
+        await query.answer()
+        created = _task_card_text(context, lang, "task_created", draft)
+        await query.edit_message_text(text=created)
+        # The model only offered the card; this is how the next turn knows the
+        # reminder really exists.
+        add_turn(
+            chat_id,
+            ChatMessage(role="user", content="[pressed Create on the reminder card]"),
+            ChatMessage(role="assistant", content=created),
+        )
+        logger.info(
+            "Task created id=%s kind=%s repeat=%s", task.id, task.kind, task.schedule.repeat
+        )
+        return
+
+    for prefix, method in (
+        (ACTION_TASK_PAUSE, "pause"),
+        (ACTION_TASK_RESUME, "resume"),
+        (ACTION_TASK_DELETE, "delete"),
+        (ACTION_TASK_OFF, "pause"),
+    ):
+        if not action.startswith(prefix):
+            continue
+        try:
+            task_id = int(action[len(prefix) :])
+        except ValueError:
+            await query.answer()
+            return
+        # Every call is scoped to this chat: an id from another chat changes nothing.
+        if method == "pause":
+            await store.call("pause", chat_id, task_id, PAUSE_USER, now=time.time())
+        elif method == "resume":
+            await store.call("resume", chat_id, task_id, now=time.time())
+        else:
+            await store.call("delete", chat_id, task_id)
+        if prefix == ACTION_TASK_OFF:
+            await query.answer(text=translator.get_string("task_turned_off", lang), show_alert=True)
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except BadRequest:
+                pass
+        else:
+            await query.answer()
+            await redraw()
+        return
+    await query.answer()
+
+
+def _build_task_runner(application, store: AsyncTaskStore) -> TaskRunner:
+    """The runner wired to this bot: plain sends, no model call."""
+
+    translator = application.bot_data["translator"]
+    forbidden = getattr(telegram.error, "Forbidden", None)
+
+    async def send_plain(chat_id: int, text: str, keyboard=None) -> None:
+        try:
+            await _send_with_retry(
+                lambda: application.bot.send_message(
+                    chat_id=chat_id, text=text, reply_markup=keyboard
+                )
+            )
+        except Exception as exc:
+            if forbidden is not None and isinstance(exc, forbidden):
+                raise TaskBlocked from exc
+            raise
+
+    async def send(task: Task) -> None:
+        keyboard = None
+        if task.schedule.repeat != REPEAT_ONCE:
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            translator.get_string("task_button_off", task.lang),
+                            callback_data=f"{ACTION_TASK_OFF}{task.id}",
+                        )
+                    ]
+                ]
+            )
+        message = f"⏰ {task.text}"
+        await send_plain(task.chat_id, message, keyboard)
+        # So "move it an hour later" or "what was that about" has something to refer to.
+        add_turn(
+            task.chat_id,
+            ChatMessage(role="user", content="[a reminder the user set earlier came due]"),
+            ChatMessage(role="assistant", content=message),
+        )
+
+    async def has_access(chat_id: int) -> bool:
+        access = application.bot_data.get("access_store")
+        return access is None or await access.paid_until(chat_id) > time.time()
+
+    async def on_paused(task: Task) -> None:
+        await send_plain(
+            task.chat_id, translator.get_string("task_paused_error", task.lang, text=task.text)
+        )
+
+    return TaskRunner(store, send=send, has_access=has_access, on_paused=on_paused)
+
+
+async def _tasks_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    runner = context.application.bot_data.get("task_runner")
+    if runner is None:
+        return
+    try:
+        await runner.tick()
+    except Exception as exc:
+        logger.error("Task tick failed type=%s", type(exc).__name__)
 
 
 async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -981,6 +1364,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if action.startswith(f"{ACTION_FEEDBACK}_"):
         await _handle_feedback_callback(query, context, translator, lang, action)
+        return
+
+    if action == ACTION_TASKS_OPEN or action.startswith("TASK_"):
+        await _handle_task_callback(query, context, chat_id, lang, action)
         return
 
     if action.startswith(LEGACY_EXPLORE_SOURCES):
@@ -1541,6 +1928,7 @@ async def fast_reply_handler(
             raise RuntimeError("Inference provider is not configured")
         drawn: tuple[GeneratedImage, ...] = ()
         files: tuple[FilePayload, ...] = ()
+        cards = 0
         truncated = False
         history = _history_for(
             context,
@@ -1573,6 +1961,7 @@ async def fast_reply_handler(
             final_answer = tools_reply.text
             drawn = tools_reply.images
             files = tools_reply.files
+            cards = tools_reply.cards
             model_name = tools_reply.model_name
             model_provider = getattr(getattr(provider, "model", None), "provider", "")
             latency_ms = tools_reply.latency_ms
@@ -1607,7 +1996,7 @@ async def fast_reply_handler(
 
         final_answer = re.sub(r"<think>.*?</think>", "", final_answer, flags=re.S | re.I).strip()
 
-        if not final_answer and not drawn and not files:
+        if not final_answer and not drawn and not files and not cards:
             await update.message.reply_text(translator.get_string("error_fast_reply_empty", lang))
             return
 
@@ -1619,7 +2008,9 @@ async def fast_reply_handler(
             # The picture or the file went out, so the turn is not empty: record
             # something the next question can refer to instead of skipping it.
             final_answer = (
-                "📄 " + ", ".join(payload.filename for payload in files) if files else "🎨"
+                "📄 " + ", ".join(payload.filename for payload in files)
+                if files
+                else ("🎨" if drawn else "⏰")
             )
         await _finalize_draft(context.bot, chat_id, draft_id, draft_task, final_answer)
 
@@ -1902,6 +2293,12 @@ async def agentic_web_reply_handler(
         if provider is not None and getattr(provider, "supports_tools", False)
         else ([], False, False, None)
     )
+    extra_rules = tool_rules(can_draw=can_draw, can_send_file=can_send_file)
+    if provider is not None and getattr(provider, "supports_tools", False):
+        reminder_tool, reminder_text = await _reminder_tool(update, context, language)
+        if reminder_tool is not None:
+            extra_tools = [*extra_tools, reminder_tool]
+            extra_rules = [reminder_text, *extra_rules]
     try:
         started_at = time.perf_counter()
         answer = None
@@ -1917,7 +2314,7 @@ async def agentic_web_reply_handler(
                     on_progress=show_progress,
                     on_text=show_text,
                     extra_tools=extra_tools,
-                    extra_rules=tool_rules(can_draw=can_draw, can_send_file=can_send_file),
+                    extra_rules=extra_rules,
                     on_tool_output=found.append,
                     on_tool_progress=show_tool_progress,
                 )
@@ -1937,6 +2334,8 @@ async def agentic_web_reply_handler(
                 answer_text = "📄 " + ", ".join(payload.filename for payload in answer.files)
             elif not answer_text and answer.images:
                 answer_text = "🎨"
+            elif not answer_text and answer.cards:
+                answer_text = "⏰"
             # The model asked for the web and every search failed: do not pass an
             # answer from memory off as a checked one.
             if not answer_text or (answer.web_failed and not (answer.images or answer.files)):
@@ -2750,6 +3149,9 @@ async def _tools_reply(
         llm_gate=llm_gate,
         on_text=on_text,
     )
+    reminder_tool, reminder_text = await _reminder_tool(update, context, lang)
+    if reminder_tool is not None:
+        tools = [*tools, reminder_tool]
     if not tools:
         return None
 
@@ -2761,6 +3163,7 @@ async def _tools_reply(
             _current_persona(context),
             can_draw=can_draw,
             can_send_file=can_send_file,
+            reminder_rule=reminder_text,
         ),
         llm_gate=llm_gate,
     )
@@ -2958,6 +3361,8 @@ def _register_handlers(application) -> None:
         application.add_handler(CommandHandler("code", code_command))
     if application.bot_data.get("feedback_chat_ids"):
         application.add_handler(CommandHandler("feedback", feedback_command))
+    if application.bot_data.get("tasks_store") is not None:
+        application.add_handler(CommandHandler("tasks", tasks_command))
 
 
 async def _best_effort_cleanup(label: str, operation) -> None:
@@ -2990,6 +3395,13 @@ async def main_async() -> None:
         access_path.parent.mkdir(parents=True, exist_ok=True)
         access_store = AsyncAccessStore(AccessStore(str(access_path)))
         access_path.chmod(0o600)
+    tasks_store = None
+    if config.SETTINGS.tasks_enabled:
+        tasks_path = Path(config.SETTINGS.tasks_db_path).expanduser()
+        tasks_path.parent.mkdir(parents=True, exist_ok=True)
+        tasks_store = AsyncTaskStore(TaskStore(str(tasks_path)))
+        # The file holds what users asked to be reminded of.
+        tasks_path.chmod(0o600)
     translator = Translator("translations.json")
     request_queue = StablePriorityQueue(maxsize=100)
     llm_semaphore = asyncio.Semaphore(1)
@@ -3075,6 +3487,11 @@ async def main_async() -> None:
     application.bot_data["translator"] = translator
     application.bot_data["settings_repo"] = settings_repo
     application.bot_data["access_store"] = access_store
+    application.bot_data["tasks_store"] = tasks_store
+    application.bot_data["task_runner"] = (
+        _build_task_runner(application, tasks_store) if tasks_store is not None else None
+    )
+    logger.info("Reminders enabled=%s", tasks_store is not None)
     application.bot_data["feedback_chat_ids"] = config.SETTINGS.feedback_chat_ids
     application.bot_data["request_queue"] = request_queue
     application.bot_data["chat_locks"] = {}
@@ -3161,12 +3578,19 @@ async def main_async() -> None:
                 commands.insert(1, BotCommand("image", "Picture from a description"))
             if access_store is not None:
                 commands.append(BotCommand("code", "Enter an access code"))
+            if tasks_store is not None:
+                commands.append(BotCommand("tasks", "Reminders"))
             if config.SETTINGS.feedback_chat_ids:
                 commands.append(BotCommand("feedback", "Write to the developer"))
             await application.bot.set_my_commands(commands)
         except telegram.error.TelegramError as exc:
             logger.warning("set_my_commands failed type=%s", type(exc).__name__)
         await application.start()
+        if tasks_store is not None:
+            # One tick at a time, one task at a time: see brainy_core/tasks.py.
+            application.job_queue.run_repeating(
+                _tasks_tick, interval=_TASKS_TICK_SECONDS, first=5, name="tasks"
+            )
 
         while True:
             try:
@@ -3213,6 +3637,8 @@ async def main_async() -> None:
         await _best_effort_cleanup("settings_repo.close", settings_repo.close)
         if access_store is not None:
             await _best_effort_cleanup("access_store.close", access_store.close)
+        if tasks_store is not None:
+            await _best_effort_cleanup("tasks_store.close", tasks_store.close)
         if application_initialized:
             await _best_effort_cleanup("application.shutdown", application.shutdown)
         logger.info("Bot has been shut down.")

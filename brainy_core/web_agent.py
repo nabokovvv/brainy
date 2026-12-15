@@ -158,6 +158,8 @@ class AgentAnswer:
     # Pictures and files the extra tools made; they travel to the chat as bytes.
     images: tuple = ()
     files: tuple = ()
+    # Cards a tool showed the user itself (a reminder to confirm).
+    cards: int = 0
 
     @property
     def used_web(self) -> bool:
@@ -354,14 +356,14 @@ class WebAgent:
             try:
                 result = await self._complete(request, llm_gate, on_text)
             except ProviderResponseError:
-                if not (bag.images or bag.files):
+                if not bag.any:
                     raise
                 # Only the closing sentence came back empty: the picture or file
                 # exists and is handed over below.
                 break
             if not result.tool_calls:
                 text = result.text.strip()
-                if not text and not (bag.images or bag.files):
+                if not text and not bag.any:
                     raise ProviderResponseError(result.model.provider)
                 return self._answer(
                     text, result.model, run, step, bag, truncated=result.finish_reason == "length"
@@ -379,7 +381,7 @@ class WebAgent:
                     if on_tool_output is not None and not output.startswith("error:"):
                         on_tool_output(output)
                 messages.append(ChatMessage(role="tool", content=output, tool_call_id=call.id))
-        if bag.images or bag.files:
+        if bag.any:
             # The picture or file exists and cost quota: hand it over even though
             # the model never wrote the closing sentence.
             return self._answer("", self._provider.model, run, self._max_steps, bag)
@@ -401,6 +403,7 @@ class WebAgent:
             truncated=truncated,
             images=tuple(bag.images),
             files=tuple(bag.files),
+            cards=len(bag.cards),
         )
 
     @staticmethod

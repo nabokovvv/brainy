@@ -54,7 +54,10 @@ def build_fast_chat_request(
         "Prefer a concise answer unless the user explicitly asks for detail. "
         + reply_language_rule(language)
         + " If you don't know something - just say so! Do not invent facts."
-        + (" " + DOCUMENT_NOTE if documents else ""),
+        # This path has no tools, so "ok, I'll remind you" would be a promise
+        # nothing keeps.
+        + " You cannot set reminders or write to the user later from this reply: "
+        "never promise to." + (" " + DOCUMENT_NOTE if documents else ""),
         persona,
     )
     return ChatRequest(

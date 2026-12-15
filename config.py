@@ -115,6 +115,10 @@ class Settings:
     # behaviour). On: a chat without a live code gets the free mode.
     access_codes_enabled: bool
     access_db_path: str
+    # Reminders the user sets in the chat. Their text is kept on disk until the
+    # task is deleted. Off: no tool, no /tasks, nothing stored.
+    tasks_enabled: bool
+    tasks_db_path: str
     # Where /feedback lands: the owner's DM and/or a channel the bot can post in.
     # Empty: no /feedback command at all.
     feedback_chat_ids: tuple[int, ...]
@@ -239,6 +243,10 @@ class Settings:
             access_db_path=source.get(
                 "ACCESS_DB_PATH", "~/.local/state/brainy/access.sqlite3"
             ).strip(),
+            tasks_enabled=_env_bool(source.get("TASKS_ENABLED"), default=False),
+            tasks_db_path=source.get(
+                "TASKS_DB_PATH", "~/.local/state/brainy/tasks.sqlite3"
+            ).strip(),
             feedback_chat_ids=_env_chat_ids(
                 source.get("FEEDBACK_CHAT_ID"), name="FEEDBACK_CHAT_ID"
             ),
@@ -319,6 +327,8 @@ class Settings:
             errors.append("USER_SETTINGS_PATH must be non-empty")
         if self.access_codes_enabled and not self.access_db_path:
             errors.append("ACCESS_DB_PATH must be non-empty when ACCESS_CODES_ENABLED is on")
+        if self.tasks_enabled and not self.tasks_db_path:
+            errors.append("TASKS_DB_PATH must be non-empty when TASKS_ENABLED is on")
         if self.whisper_backend not in {"python", "cpp", "rumble"}:
             errors.append("WHISPER_BACKEND must be 'python', 'cpp' or 'rumble'")
         if self.whisper_backend == "rumble" and not (self.rumble_python and self.rumble_script):

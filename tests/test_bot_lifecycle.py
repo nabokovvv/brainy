@@ -1230,6 +1230,13 @@ class HandlerRegistrationTests(unittest.TestCase):
         self.assertIs(by_callback[bot.image_command].kwargs.get("block"), False)
         self.assertEqual(len(added), 9)
 
+    def test_tasks_command_exists_only_when_reminders_are_on(self) -> None:
+        without = {handler.args[-1] for handler in self._registered(tasks_store=None)}
+        added = {handler.args[-1]: handler for handler in self._registered(tasks_store=object())}
+
+        self.assertNotIn(bot.tasks_command, without)
+        self.assertEqual(added[bot.tasks_command].args[0], "tasks")
+
     def test_feedback_command_exists_only_when_owner_chats_are_set(self) -> None:
         without = {handler.args[-1] for handler in self._registered(feedback_chat_ids=())}
         added = {handler.args[-1]: handler for handler in self._registered(feedback_chat_ids=(1,))}
@@ -2906,6 +2913,550 @@ class AccessGateTests(unittest.IsolatedAsyncioTestCase):
                 bot._register_handlers(application)
             callbacks = {handler.args[-1] for handler in added}
             self.assertEqual(bot.code_command in callbacks, gate)
+
+
+class _ReminderProvider:
+    """A tool-capable provider that asks for one reminder, then answers."""
+
+    supports_tools = True
+
+    def __init__(self, arguments: str, closing: str = "Подтвердите карточку.") -> None:
+        self.arguments = arguments
+        self.closing = closing
+        self.requests: list[object] = []
+
+    @property
+    def model(self) -> ProviderModel:
+        return ProviderModel(provider="fake", name="reminder-model", is_local=False)
+
+    async def chat(self, request: object) -> ChatResult:
+        self.requests.append(request)
+        if request.tools and not any(message.role == "tool" for message in request.messages):
+            return ChatResult(
+                text="",
+                model=self.model,
+                latency_ms=10,
+                tool_calls=(
+                    ToolCall(id="call-1", name="schedule_reminder", arguments=self.arguments),
+                ),
+            )
+        return ChatResult(text=self.closing, model=self.model, latency_ms=10)
+
+
+class _TaskQuery:
+    def __init__(self, data: str) -> None:
+        self.data = data
+        self.answers: list[dict[str, object]] = []
+        self.edits: list[str] = []
+        self.markups: list[object] = []
+
+    async def answer(self, **kwargs: object) -> None:
+        self.answers.append(kwargs)
+
+    async def edit_message_text(self, *, text: str, reply_markup: object | None = None) -> None:
+        self.edits.append(text)
+        self.markups.append(reply_markup)
+
+    async def edit_message_reply_markup(self, *, reply_markup: object | None = None) -> None:
+        self.markups.append(reply_markup)
+
+
+def _buttons(markup: object) -> list[tuple[str, str]]:
+    return [
+        (button.args[0], button.callback_data)
+        for row in markup.args[0]
+        for button in row
+        if hasattr(button, "callback_data")
+    ]
+
+
+class ReminderTests(unittest.IsolatedAsyncioTestCase):
+    CHAT_ID = 7100
+
+    def setUp(self) -> None:
+        import tempfile
+
+        from brainy_core.tasks import AsyncTaskStore, TaskStore
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raw = TaskStore(f"{self.tmp.name}/tasks.sqlite3")
+        self.tasks = AsyncTaskStore(self.raw)
+        bot.clear(self.CHAT_ID)
+        self.addCleanup(bot.clear, self.CHAT_ID)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.raw.close)
+
+    def _context(self, provider=None, *, access=None, chat_data: dict | None = None):
+        bot_data: dict[str, object] = {
+            "translator": _Translator(),
+            "llm_semaphore": asyncio.Semaphore(1),
+            "inference_provider": provider,
+            "image_tool_budget": None,
+            "tasks_store": self.tasks,
+            "access_store": access,
+        }
+        return SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru", **(chat_data or {})},
+            application=SimpleNamespace(bot_data=bot_data),
+            args=[],
+        )
+
+    def _update(self, message=None, chat_id: int | None = None):
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(id=chat_id or self.CHAT_ID),
+            effective_user=SimpleNamespace(id=77, is_bot=False, language_code="ru"),
+            message=message,
+            effective_message=message,
+            callback_query=None,
+        )
+
+    async def _ask(self, context, query: str) -> list[str]:
+        final: list[str] = []
+
+        async def capture_final(update_arg, text: str, **kwargs: object) -> None:
+            final.append(text)
+
+        with patch.object(bot, "send_rich", capture_final):
+            await bot.fast_reply_handler(self._update(_ImageMessage()), context, query)
+        return final
+
+    async def _press(self, context, data: str, chat_id: int | None = None) -> _TaskQuery:
+        query = _TaskQuery(data)
+        update = self._update(chat_id=chat_id)
+        update.callback_query = query
+        await bot.button(update, context)
+        return query
+
+    async def _card(self, context) -> tuple[str, str]:
+        """Ask for a reminder; return the Create and Cancel callback data of the card."""
+
+        await self._ask(context, "напомни через 20 минут выпить воды")
+        (_, kwargs) = context.bot.sent[-1]
+        (create, cancel) = _buttons(kwargs["reply_markup"])
+        return create[1], cancel[1]
+
+    # --- the model offers, the user decides ---------------------------------
+
+    async def test_asking_shows_a_card_and_saves_nothing(self) -> None:
+        provider = _ReminderProvider('{"text": "выпить воды", "in_minutes": 20}')
+        context = self._context(provider)
+
+        final = await self._ask(context, "напомни через 20 минут выпить воды")
+
+        self.assertEqual(len(context.bot.sent), 1)
+        (_, kwargs) = context.bot.sent[0]
+        self.assertEqual(kwargs["chat_id"], self.CHAT_ID)
+        self.assertTrue(kwargs["text"].startswith("task_card:ru"))
+        labels = [label for label, _ in _buttons(kwargs["reply_markup"])]
+        self.assertEqual(labels, ["task_button_create:ru", "task_button_cancel:ru"])
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+        self.assertIn("Подтвердите карточку.", final[0])
+        self.assertIn("schedule_reminder", [tool.name for tool in provider.requests[0].tools])
+
+    async def test_create_stores_the_task_for_the_chat_that_pressed(self) -> None:
+        context = self._context(_ReminderProvider('{"text": "выпить воды", "in_minutes": 20}'))
+        create, _ = await self._card(context)
+
+        query = await self._press(context, create)
+
+        (task,) = self.raw.list(self.CHAT_ID)
+        self.assertEqual((task.text, task.lang, task.kind), ("выпить воды", "ru", "reminder"))
+        self.assertAlmostEqual(task.next_run, time.time() + 1200, delta=5)
+        self.assertTrue(query.edits[0].startswith("task_created:ru"))
+        # The card's buttons are gone and the next turn can see the reminder exists.
+        self.assertIsNone(query.markups[0])
+        history = bot.get_history(self.CHAT_ID, 10_000)
+        self.assertTrue(history[-1].content.startswith("task_created:ru"))
+
+    async def test_create_pressed_twice_makes_one_task(self) -> None:
+        context = self._context(_ReminderProvider('{"text": "вода", "in_minutes": 20}'))
+        create, _ = await self._card(context)
+        await self._press(context, create)
+        second = await self._press(context, create)
+        self.assertEqual(len(self.raw.list(self.CHAT_ID)), 1)
+        self.assertEqual(second.answers[0]["text"], "task_expired:ru")
+
+    async def test_cancel_saves_nothing(self) -> None:
+        context = self._context(_ReminderProvider('{"text": "вода", "in_minutes": 20}'))
+        create, cancel = await self._card(context)
+        query = await self._press(context, cancel)
+        self.assertEqual(query.edits, ["task_cancelled:ru"])
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+        # ... and the Create button of the same card is dead too.
+        await self._press(context, create)
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+    async def test_a_card_nobody_pressed_expires(self) -> None:
+        context = self._context(_ReminderProvider('{"text": "вода", "in_minutes": 20}'))
+        create, _ = await self._card(context)
+        with patch.object(bot.time, "time", return_value=time.time() + 16 * 60):
+            query = await self._press(context, create)
+        self.assertEqual(query.answers[0]["text"], "task_expired:ru")
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+    async def test_a_card_from_another_chat_cannot_be_confirmed_here(self) -> None:
+        context = self._context(_ReminderProvider('{"text": "вода", "in_minutes": 20}'))
+        create, _ = await self._card(context)
+        stranger = self._context()
+        await self._press(stranger, create, chat_id=999)
+        self.assertEqual(self.raw.list(999), [])
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+    async def test_an_empty_closing_sentence_still_counts_as_an_answer(self) -> None:
+        provider = _ReminderProvider('{"text": "вода", "in_minutes": 20}', closing="")
+        context = self._context(provider)
+        message = _ImageMessage()
+        final: list[str] = []
+
+        async def capture_final(update_arg, text: str, **kwargs: object) -> None:
+            final.append(text)
+
+        with patch.object(bot, "send_rich", capture_final):
+            await bot.fast_reply_handler(self._update(message), context, "напомни про воду")
+
+        self.assertEqual(message.replies, [])
+        self.assertEqual(len(context.bot.sent), 1)
+        self.assertTrue(final and final[0].startswith("⏰"))
+
+    # --- Web ON -------------------------------------------------------------
+
+    async def _web(self, context, agent, query: str = "напомни через 20 минут") -> list[str]:
+        context.application.bot_data["web_agent"] = agent
+        sent: list[str] = []
+
+        async def capture(update_arg, text: str, **kwargs: object) -> None:
+            sent.append(text)
+
+        with patch.object(bot, "send_rich", capture):
+            await bot.agentic_web_reply_handler(
+                self._update(_ImageMessage()), context, query, language="ru"
+            )
+        return sent
+
+    async def test_with_web_on_the_reminder_tool_and_its_rule_are_offered(self) -> None:
+        context = self._context(_ReminderProvider("{}"))
+
+        class _CardAgent:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            async def run(self, query, language, **kwargs):
+                from brainy_core.tool_agent import AgentArtifacts
+
+                self.calls.append(kwargs)
+                tool = next(t for t in kwargs["extra_tools"] if t.spec.name == "schedule_reminder")
+                bag = AgentArtifacts()
+                await tool.handler({"text": "вода", "in_minutes": 20}, bag, None)
+                # The model wrote no closing sentence after the card.
+                return dataclasses.replace(_agent_answer(""), cards=len(bag.cards))
+
+        agent = _CardAgent()
+        sent = await self._web(context, agent)
+
+        self.assertTrue(any("schedule_reminder" in rule for rule in agent.calls[0]["extra_rules"]))
+        self.assertTrue(context.bot.sent[0][1]["text"].startswith("task_card:ru"))
+        self.assertTrue(sent and sent[0].startswith("⏰"))
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+    async def test_with_web_on_free_mode_gets_no_reminder_tool(self) -> None:
+        context = self._context(_ReminderProvider("{}"), access=object())
+        agent = _FakeAgent(_agent_answer("Привет!"))
+        await self._web(context, agent)
+        self.assertEqual(list(agent.calls[0]["extra_tools"]), [])
+        self.assertEqual(list(agent.calls[0]["extra_rules"]), [])
+
+    # --- time zone ----------------------------------------------------------
+
+    async def test_the_zone_named_by_the_model_is_shown_and_saved_on_create(self) -> None:
+        provider = _ReminderProvider(
+            '{"text": "зарядка", "repeat": "daily", "time": "07:00", "timezone": "Asia/Tokyo"}'
+        )
+        context = self._context(provider)
+        create, _ = await self._card(context)
+        self.assertEqual(self.raw.get_tz(self.CHAT_ID), "")
+
+        await self._press(context, create)
+
+        self.assertEqual(self.raw.get_tz(self.CHAT_ID), "Asia/Tokyo")
+        (task,) = self.raw.list(self.CHAT_ID)
+        self.assertEqual((task.tz, task.schedule.hour), ("Asia/Tokyo", 7))
+        # The next request tells the model the zone, so it does not ask again.
+        await self._ask(context, "напомни ещё")
+        self.assertIn("Asia/Tokyo", provider.requests[-1].messages[0].content)
+
+    async def test_a_clock_time_with_no_zone_shows_no_card(self) -> None:
+        provider = _ReminderProvider('{"text": "зарядка", "repeat": "daily", "time": "07:00"}')
+        context = self._context(provider)
+        await self._ask(context, "напоминай каждый день в 7 про зарядку")
+        self.assertEqual(context.bot.sent, [])
+        tool_output = provider.requests[-1].messages[-1].content
+        self.assertIn("time zone is not known", tool_output)
+
+    # --- limits and the gate ------------------------------------------------
+
+    async def test_at_the_limit_no_card_is_shown(self) -> None:
+        from brainy_core.tasks import LIMITS, Schedule
+
+        for _ in range(LIMITS["reminder"]):
+            self.raw.add(
+                self.CHAT_ID,
+                "reminder",
+                "x",
+                Schedule(repeat="daily", hour=9),
+                "UTC",
+                "ru",
+                now=time.time(),
+            )
+        provider = _ReminderProvider('{"text": "вода", "in_minutes": 20}')
+        context = self._context(provider)
+        await self._ask(context, "напомни про воду")
+        self.assertEqual(context.bot.sent, [])
+        self.assertIn("the most allowed", provider.requests[-1].messages[-1].content)
+
+    async def test_free_mode_gets_no_reminder_tool_and_no_list(self) -> None:
+        provider = _ReminderProvider('{"text": "вода", "in_minutes": 20}')
+        context = self._context(provider, access=object())
+        self.assertFalse(bot._has_full_access(context))
+
+        await self._ask(context, "напомни через 20 минут")
+        self.assertTrue(all(not request.tools for request in provider.requests))
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+        context.chat_data["access_checked_at"] = time.time()
+        await bot.tasks_command(self._update(), context)
+        (_, kwargs) = context.bot.sent[-1]
+        self.assertEqual(kwargs["text"], "access_locked:ru")
+
+    async def test_an_old_card_does_not_work_after_the_access_ran_out(self) -> None:
+        context = self._context(_ReminderProvider('{"text": "вода", "in_minutes": 20}'))
+        create, _ = await self._card(context)
+        context.application.bot_data["access_store"] = object()
+        context.chat_data["access_checked_at"] = time.time()
+        query = await self._press(context, create)
+        self.assertEqual(query.answers[0]["text"], "access_locked:ru")
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+    async def test_without_access_old_tasks_can_be_seen_and_deleted_but_not_resumed(self) -> None:
+        task = self._add()
+        self.raw.pause_chat(self.CHAT_ID, "access", now=time.time())
+        context = self._context(access=object(), chat_data={"access_checked_at": time.time()})
+
+        await bot.tasks_command(self._update(), context)
+        self.assertIn("1. 🔒 вода", context.bot.sent[-1][1]["text"])
+
+        query = await self._press(context, f"TASK_RESUME_{task.id}")
+        self.assertEqual(query.answers[0]["text"], "access_locked:ru")
+        self.assertEqual(self.raw.get(task.id).status, "paused")
+
+        await self._press(context, f"TASK_DEL_{task.id}")
+        self.assertIsNone(self.raw.get(task.id))
+
+    async def test_without_the_feature_there_is_no_tool_and_no_button(self) -> None:
+        provider = _FileProvider()
+        context = self._context(provider)
+        context.application.bot_data["tasks_store"] = None
+        context.application.bot_data["file_output_enabled"] = True
+        await self._ask(context, "привет")
+        names = [tool.name for request in provider.requests for tool in request.tools]
+        self.assertNotIn("schedule_reminder", names)
+        labels = [label for label, _ in _buttons(bot.get_settings_keyboard(context, "ru"))]
+        self.assertNotIn("settings_tasks_button:ru", labels)
+
+    # --- /tasks -------------------------------------------------------------
+
+    def _add(self, chat_id: int | None = None, text: str = "вода"):
+        from brainy_core.tasks import Schedule
+
+        return self.raw.add(
+            chat_id or self.CHAT_ID,
+            "reminder",
+            text,
+            Schedule(repeat="daily", hour=9),
+            "Europe/Berlin",
+            "ru",
+            now=time.time(),
+        )
+
+    async def test_the_list_shows_each_task_with_its_buttons(self) -> None:
+        first = self._add(text="вода")
+        second = self._add(text="я" * 200)
+        self._add(chat_id=999, text="чужое")
+        context = self._context()
+
+        await bot.tasks_command(self._update(), context)
+
+        (_, kwargs) = context.bot.sent[-1]
+        text = kwargs["text"]
+        self.assertIn("1. вода", text)
+        self.assertIn("2. " + "я" * 79 + "…", text)
+        self.assertNotIn("чужое", text)
+        data = [callback for _, callback in _buttons(kwargs["reply_markup"])]
+        self.assertEqual(
+            data[:4],
+            [
+                f"TASK_PAUSE_{first.id}",
+                f"TASK_DEL_{first.id}",
+                f"TASK_PAUSE_{second.id}",
+                f"TASK_DEL_{second.id}",
+            ],
+        )
+        self.assertTrue(all(len(callback.encode()) <= 64 for callback in data))
+
+    async def test_an_empty_list_says_how_to_ask(self) -> None:
+        context = self._context()
+        await bot.tasks_command(self._update(), context)
+        self.assertEqual(context.bot.sent[-1][1]["text"], "task_list_empty:ru")
+
+    async def test_pause_resume_and_delete_from_the_list(self) -> None:
+        task = self._add()
+        context = self._context()
+
+        query = await self._press(context, f"TASK_PAUSE_{task.id}")
+        self.assertEqual(self.raw.get(task.id).status, "paused")
+        self.assertIn(f"TASK_RESUME_{task.id}", [c for _, c in _buttons(query.markups[-1])])
+        self.assertIn("⏸ вода", query.edits[-1])
+
+        await self._press(context, f"TASK_RESUME_{task.id}")
+        self.assertEqual(self.raw.get(task.id).status, "active")
+
+        query = await self._press(context, f"TASK_DEL_{task.id}")
+        self.assertIsNone(self.raw.get(task.id))
+        self.assertEqual(query.edits[-1], "task_list_empty:ru")
+
+    async def test_buttons_with_another_chats_task_id_change_nothing(self) -> None:
+        theirs = self._add(chat_id=999)
+        context = self._context()
+        for action in ("TASK_PAUSE_", "TASK_DEL_", "TASK_OFF_", "TASK_RESUME_"):
+            await self._press(context, f"{action}{theirs.id}")
+        self.assertEqual(self.raw.get(theirs.id).status, "active")
+
+    async def test_a_malformed_button_is_ignored(self) -> None:
+        context = self._context()
+        query = await self._press(context, "TASK_DEL_abc")
+        self.assertEqual(query.edits, [])
+        self.assertEqual(len(query.answers), 1)
+
+    async def test_the_settings_hub_opens_the_list(self) -> None:
+        self._add()
+        context = self._context()
+        labels = dict(_buttons(bot.get_settings_keyboard(context, "ru")))
+        self.assertEqual(labels["settings_tasks_button:ru"], "TASKS_OPEN")
+        query = await self._press(context, "TASKS_OPEN")
+        self.assertIn("1. вода", query.edits[-1])
+
+    # --- delivery -----------------------------------------------------------
+
+    def _application(self, access=None, bot_instance=None):
+        return SimpleNamespace(
+            bot=bot_instance or _Bot(),
+            bot_data={"translator": _Translator(), "access_store": access},
+        )
+
+    async def _due(self, task):
+        # A second ago: due, and not so late that a repeating task is skipped.
+        self.raw._conn.execute(
+            "UPDATE tasks SET next_run = ? WHERE id = ?", (time.time() - 1, task.id)
+        )
+        return self.raw.get(task.id)
+
+    async def test_a_due_reminder_is_sent_as_the_users_own_text(self) -> None:
+        task = await self._due(self._add(text="позвонить в банк"))
+        application = self._application()
+        runner = bot._build_task_runner(application, self.tasks)
+
+        self.assertEqual(await runner.tick(), 1)
+
+        (_, kwargs) = application.bot.sent[0]
+        self.assertEqual(kwargs["chat_id"], self.CHAT_ID)
+        self.assertEqual(kwargs["text"], "⏰ позвонить в банк")
+        # A repeating reminder carries its own off switch.
+        self.assertEqual(
+            _buttons(kwargs["reply_markup"]), [("task_button_off:ru", f"TASK_OFF_{task.id}")]
+        )
+        self.assertEqual(bot.get_history(self.CHAT_ID, 10_000)[-1].content, "⏰ позвонить в банк")
+        self.assertEqual(await runner.tick(), 0)
+
+    async def test_a_one_off_reminder_has_no_off_button(self) -> None:
+        from brainy_core.tasks import Schedule
+
+        # Set two minutes ago for one minute ago: it is simply due.
+        task = self.raw.add(
+            self.CHAT_ID,
+            "reminder",
+            "вода",
+            Schedule(repeat="once", at=time.time() - 60),
+            "",
+            "ru",
+            now=time.time() - 120,
+        )
+        application = self._application()
+        await bot._build_task_runner(application, self.tasks).tick()
+        self.assertEqual(application.bot.sent[0][1]["text"], "⏰ вода")
+        self.assertIsNone(application.bot.sent[0][1]["reply_markup"])
+        self.assertIsNone(self.raw.get(task.id))
+
+    async def test_the_off_button_pauses_that_reminder(self) -> None:
+        task = self._add()
+        context = self._context()
+        query = await self._press(context, f"TASK_OFF_{task.id}")
+        self.assertEqual(self.raw.get(task.id).status, "paused")
+        self.assertEqual(query.answers[0]["text"], "task_turned_off:ru")
+        self.assertEqual(query.edits, [])
+
+    async def test_a_user_who_blocked_the_bot_gets_their_reminders_paused(self) -> None:
+        task = await self._due(self._add())
+
+        class _BlockedBot(_Bot):
+            async def send_message(self, *args: object, **kwargs: object) -> object:
+                raise _ForbiddenError("bot was blocked by the user")
+
+        application = self._application(bot_instance=_BlockedBot())
+        self.assertEqual(await bot._build_task_runner(application, self.tasks).tick(), 0)
+        paused = self.raw.get(task.id)
+        self.assertEqual((paused.status, paused.pause_reason), ("paused", "blocked"))
+
+    async def test_a_reminder_is_not_sent_once_the_access_has_run_out(self) -> None:
+        import tempfile
+
+        from brainy_core.access import AccessStore
+
+        task = await self._due(self._add())
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccessStore(f"{tmp}/access.sqlite3")
+            try:
+                application = self._application(access=_AccessStoreStub(store))
+                runner = bot._build_task_runner(application, self.tasks)
+                self.assertEqual(await runner.tick(), 0)
+                self.assertEqual(application.bot.sent, [])
+                self.assertEqual(self.raw.get(task.id).pause_reason, "access")
+
+                # A new code brings the reminders back.
+                (code,) = store.create_codes(30)
+                context = self._context(access=_AccessStoreStub(store))
+                await bot._redeem_code(self._update(_TextMessage(code)), context, code, "ru")
+                self.assertEqual(self.raw.get(task.id).status, "active")
+            finally:
+                store.close()
+
+    async def test_the_reminder_goes_out_in_the_language_it_was_set_in(self) -> None:
+        from brainy_core.tasks import Schedule
+
+        task = self.raw.add(
+            self.CHAT_ID,
+            "reminder",
+            "water",
+            Schedule(repeat="daily", hour=9),
+            "UTC",
+            "en",
+            now=time.time(),
+        )
+        await self._due(task)
+        application = self._application()
+        await bot._build_task_runner(application, self.tasks).tick()
+        self.assertEqual(
+            _buttons(application.bot.sent[0][1]["reply_markup"])[0][0], "task_button_off:en"
+        )
 
 
 class MemoryChoiceWithRealStringsTests(unittest.IsolatedAsyncioTestCase):
