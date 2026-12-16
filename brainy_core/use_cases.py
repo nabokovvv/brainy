@@ -34,6 +34,7 @@ def build_fast_chat_request(
     documents: Sequence[ExtractedDocument] = (),
     tools: Sequence[ToolSpec] = (),
     tools_failed: bool = False,
+    free_plan: bool = False,
 ) -> ChatRequest:
     """Build the direct local-chat request without routing or provider work.
 
@@ -45,6 +46,7 @@ def build_fast_chat_request(
     keeping repeated round-trips bounded. ``tools_failed`` is set for a user who
     has the tools when they did not work for this reply: the prompt then says so
     instead of "you cannot set reminders", which is only true on the free plan.
+    ``free_plan`` (no access) adds what free mode does and what a code opens.
     ``documents`` are already-extracted,
     bounded documents placed after the question in the same turn. ``tools``
     offers the drawing tool on the same request, so a message that carries a
@@ -53,6 +55,8 @@ def build_fast_chat_request(
 
     key = "paid.chat_tools_failed" if tools_failed else "free.chat"
     system_prompt = prompts.render(key, language_rule=reply_language_rule(language))
+    if free_plan:
+        system_prompt = f"{system_prompt} {prompts.text('free.about')}"
     if documents:
         system_prompt = f"{system_prompt} {document_note()}"
     system_prompt = with_persona(system_prompt, persona)

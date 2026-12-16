@@ -1634,6 +1634,10 @@ class ToolsFailedPromptTests(unittest.IsolatedAsyncioTestCase):
         system = await self._answer(paid=False)
         self.assertIn("cannot set reminders", system)
         self.assertNotIn("did not work", system)
+        self.assertIn("You are in free mode", system)
+
+    async def test_paid_user_is_not_told_it_is_free_mode(self) -> None:
+        self.assertNotIn("free mode", await self._answer(paid=True))
 
 
 class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):

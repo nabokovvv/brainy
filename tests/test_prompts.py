@@ -64,6 +64,19 @@ class FreeAndPaidPlainChatTests(unittest.TestCase):
         system = build_fast_chat_request("напомни", "ru").messages[0].content
         self.assertIn("cannot set reminders", system)
 
+    def test_free_plan_says_what_it_can_do_and_what_a_code_opens(self) -> None:
+        system = build_fast_chat_request("что ты умеешь?", "ru", free_plan=True).messages[0].content
+        self.assertIn("You are in free mode", system)
+        self.assertIn("/code", system)
+        for feature in ("search the web", "draw pictures", "reminders", "watch web pages"):
+            self.assertIn(feature, system)
+
+    def test_a_paid_user_without_tools_is_not_told_it_is_free_mode(self) -> None:
+        for kwargs in ({}, {"tools_failed": True}):
+            with self.subTest(**kwargs):
+                system = build_fast_chat_request("hi", "ru", **kwargs).messages[0].content
+                self.assertNotIn("free mode", system)
+
     def test_paid_with_broken_tools_says_it_failed(self) -> None:
         system = build_fast_chat_request("напомни", "ru", tools_failed=True).messages[0].content
         self.assertNotIn("cannot set reminders", system)

@@ -81,6 +81,14 @@ Prefer a concise answer unless the user explicitly asks for detail.
 If you don't know something - just say so! Do not invent facts.
 You cannot set reminders or write to the user later from this reply: never promise to.
 '''
+# Добавляется к chat только пользователю без доступа (бесплатный режим): что бот
+# умеет сейчас и что откроет код. Платный без инструментов этого не получает.
+about = '''
+You are in free mode: you only give fast answers in a plain chat with short memory.
+With an access code (/code) you also search the web with sources, draw pictures, create
+files, set reminders and scheduled tasks, watch web pages for changes and keep a longer
+memory. Say this briefly when the user asks what you can do or asks for one of these.
+'''
 
 # ─────────────────────────────── PAID ───────────────────────────────
 

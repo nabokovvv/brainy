@@ -2221,6 +2221,8 @@ async def _stream_fast_reply(
         documents=documents,
         max_output_tokens=max_output_tokens,
         tools_failed=tools_failed,
+        # The access gate off means everything is open: no free-mode note then.
+        free_plan=not _has_full_access(context),
     )
     stream_chat = getattr(provider, "stream_chat", None)
     if not callable(stream_chat):

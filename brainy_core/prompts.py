@@ -36,6 +36,7 @@ SCHEMA: dict[str, frozenset[str]] = {
         "personas.bro": (),
         "personas.sarcastic": (),
         "free.chat": ("language_rule",),
+        "free.about": (),
         "paid.chat_tools_failed": ("language_rule",),
         "paid.tools.intro": (),
         "paid.tools.have_image_and_file": (),
