@@ -2936,9 +2936,7 @@ class _ReminderProvider:
                 text="",
                 model=self.model,
                 latency_ms=10,
-                tool_calls=(
-                    ToolCall(id="call-1", name="schedule_reminder", arguments=self.arguments),
-                ),
+                tool_calls=(ToolCall(id="call-1", name="schedule_task", arguments=self.arguments),),
             )
         return ChatResult(text=self.closing, model=self.model, latency_ms=10)
 
@@ -3052,7 +3050,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(labels, ["task_button_create:ru", "task_button_cancel:ru"])
         self.assertEqual(self.raw.list(self.CHAT_ID), [])
         self.assertIn("Подтвердите карточку.", final[0])
-        self.assertIn("schedule_reminder", [tool.name for tool in provider.requests[0].tools])
+        self.assertIn("schedule_task", [tool.name for tool in provider.requests[0].tools])
 
     async def test_create_stores_the_task_for_the_chat_that_pressed(self) -> None:
         context = self._context(_ReminderProvider('{"text": "выпить воды", "in_minutes": 20}'))
@@ -3145,7 +3143,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
                 from brainy_core.tool_agent import AgentArtifacts
 
                 self.calls.append(kwargs)
-                tool = next(t for t in kwargs["extra_tools"] if t.spec.name == "schedule_reminder")
+                tool = next(t for t in kwargs["extra_tools"] if t.spec.name == "schedule_task")
                 bag = AgentArtifacts()
                 await tool.handler({"text": "вода", "in_minutes": 20}, bag, None)
                 # The model wrote no closing sentence after the card.
@@ -3154,7 +3152,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         agent = _CardAgent()
         sent = await self._web(context, agent)
 
-        self.assertTrue(any("schedule_reminder" in rule for rule in agent.calls[0]["extra_rules"]))
+        self.assertTrue(any("schedule_task" in rule for rule in agent.calls[0]["extra_rules"]))
         self.assertTrue(context.bot.sent[0][1]["text"].startswith("task_card:ru"))
         self.assertTrue(sent and sent[0].startswith("⏰"))
         self.assertEqual(self.raw.list(self.CHAT_ID), [])
@@ -3243,7 +3241,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         context = self._context(access=object(), chat_data={"access_checked_at": time.time()})
 
         await bot.tasks_command(self._update(), context)
-        self.assertIn("1. 🔒 вода", context.bot.sent[-1][1]["text"])
+        self.assertIn("1. 🔒 ⏰ вода", context.bot.sent[-1][1]["text"])
 
         query = await self._press(context, f"TASK_RESUME_{task.id}")
         self.assertEqual(query.answers[0]["text"], "access_locked:ru")
@@ -3259,7 +3257,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         context.application.bot_data["file_output_enabled"] = True
         await self._ask(context, "привет")
         names = [tool.name for request in provider.requests for tool in request.tools]
-        self.assertNotIn("schedule_reminder", names)
+        self.assertNotIn("schedule_task", names)
         labels = [label for label, _ in _buttons(bot.get_settings_keyboard(context, "ru"))]
         self.assertNotIn("settings_tasks_button:ru", labels)
 
@@ -3288,8 +3286,8 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
 
         (_, kwargs) = context.bot.sent[-1]
         text = kwargs["text"]
-        self.assertIn("1. вода", text)
-        self.assertIn("2. " + "я" * 79 + "…", text)
+        self.assertIn("1. ⏰ вода", text)
+        self.assertIn("2. ⏰ " + "я" * 79 + "…", text)
         self.assertNotIn("чужое", text)
         data = [callback for _, callback in _buttons(kwargs["reply_markup"])]
         self.assertEqual(
@@ -3315,7 +3313,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         query = await self._press(context, f"TASK_PAUSE_{task.id}")
         self.assertEqual(self.raw.get(task.id).status, "paused")
         self.assertIn(f"TASK_RESUME_{task.id}", [c for _, c in _buttons(query.markups[-1])])
-        self.assertIn("⏸ вода", query.edits[-1])
+        self.assertIn("⏸ ⏰ вода", query.edits[-1])
 
         await self._press(context, f"TASK_RESUME_{task.id}")
         self.assertEqual(self.raw.get(task.id).status, "active")
@@ -3343,7 +3341,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         labels = dict(_buttons(bot.get_settings_keyboard(context, "ru")))
         self.assertEqual(labels["settings_tasks_button:ru"], "TASKS_OPEN")
         query = await self._press(context, "TASKS_OPEN")
-        self.assertIn("1. вода", query.edits[-1])
+        self.assertIn("1. ⏰ вода", query.edits[-1])
 
     # --- delivery -----------------------------------------------------------
 
@@ -3457,6 +3455,327 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             _buttons(application.bot.sent[0][1]["reply_markup"])[0][0], "task_button_off:en"
         )
+
+
+class _RequestProvider:
+    """A plain provider for scheduled requests: records each request, answers once."""
+
+    supports_tools = True
+
+    def __init__(self, text: str = "**Итог**: рынок вырос.", finish: str = "stop") -> None:
+        self.text = text
+        self.finish = finish
+        self.requests: list[object] = []
+
+    @property
+    def model(self) -> ProviderModel:
+        return ProviderModel(provider="fake", name="sched-model", is_local=False)
+
+    async def chat(self, request: object) -> ChatResult:
+        self.requests.append(request)
+        if request.tools and not any(message.role == "tool" for message in request.messages):
+            return ChatResult(
+                text="",
+                model=self.model,
+                latency_ms=10,
+                tool_calls=(ToolCall(id="c1", name="schedule_task", arguments=self.arguments),),
+            )
+        return ChatResult(
+            text=self.text, model=self.model, latency_ms=10, finish_reason=self.finish
+        )
+
+
+class ScheduledRequestTests(unittest.IsolatedAsyncioTestCase):
+    """Release 2: a request the model carries out on a schedule."""
+
+    CHAT_ID = 7200
+
+    def setUp(self) -> None:
+        import tempfile
+
+        from brainy_core.tasks import AsyncTaskStore, TaskStore
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raw = TaskStore(f"{self.tmp.name}/tasks.sqlite3")
+        self.tasks = AsyncTaskStore(self.raw)
+        bot.clear(self.CHAT_ID)
+        self.addCleanup(bot.clear, self.CHAT_ID)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.raw.close)
+
+    def _application(self, provider=None, *, web_agent=None, bot_instance=None, settings=None):
+        return SimpleNamespace(
+            bot=bot_instance or _Bot(),
+            bot_data={
+                "translator": _Translator(),
+                "access_store": None,
+                "inference_provider": provider,
+                "llm_semaphore": asyncio.Semaphore(1),
+                "task_web_agent": web_agent,
+                "settings_repo": settings,
+            },
+        )
+
+    def _add(self, kind: str = "request", text: str = "сводка новостей о крипте", repeat="daily"):
+        from brainy_core.tasks import Schedule
+
+        schedule = (
+            Schedule(repeat="daily", hour=8)
+            if repeat == "daily"
+            else Schedule(repeat="once", at=time.time() + 60)
+        )
+        task = self.raw.add(
+            self.CHAT_ID, kind, text, schedule, "Europe/Berlin", "ru", now=time.time() - 120
+        )
+        self.raw._conn.execute(
+            "UPDATE tasks SET next_run = ? WHERE id = ?", (time.time() - 1, task.id)
+        )
+        return self.raw.get(task.id)
+
+    async def _run(self, application) -> list[str]:
+        sent: list[tuple[object, str, dict]] = []
+
+        async def capture(target, text: str, **kwargs: object) -> None:
+            sent.append((target, text, kwargs))
+
+        with patch.object(bot, "send_rich", capture):
+            count = await bot._build_request_runner(application, self.tasks).tick()
+        self.sent = sent
+        return count
+
+    async def test_a_due_request_is_answered_by_the_model_and_sent_to_its_chat(self) -> None:
+        task = self._add()
+        provider = _RequestProvider()
+        application = self._application(provider)
+
+        self.assertEqual(await self._run(application), 1)
+
+        (request,) = provider.requests
+        # No history, no tools: the request alone.
+        self.assertEqual([m.role for m in request.messages], ["system", "user"])
+        self.assertEqual(request.messages[1].content, "сводка новостей о крипте")
+        self.assertEqual(request.tools, ())
+        self.assertIn("scheduled earlier", request.messages[0].content)
+        (target, text, kwargs) = self.sent[0]
+        self.assertIn("сводка новостей о крипте", text)
+        self.assertIn("рынок вырос", text)
+        self.assertEqual(
+            _buttons(kwargs["reply_markup"]), [("task_button_off:ru", f"TASK_OFF_{task.id}")]
+        )
+        # The reply goes to the task's chat and nowhere else.
+        await target.effective_message.reply_text("x")
+        self.assertEqual(application.bot.sent[-1][1]["chat_id"], self.CHAT_ID)
+        history = bot.get_history(self.CHAT_ID, 10_000)
+        self.assertIn("рынок вырос", history[-1].content)
+
+    async def test_the_second_run_the_same_day_is_skipped_with_a_notice(self) -> None:
+        provider = _RequestProvider()
+        application = self._application(provider)
+        first = self._add(kind="request_web")
+        self.assertEqual(await self._run(application), 1)
+        self.raw.delete(self.CHAT_ID, first.id)
+        self._add(kind="request_web")
+        self.assertEqual(await self._run(application), 0)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertTrue(application.bot.sent[-1][1]["text"].startswith("task_skipped_limit:ru"))
+
+    async def test_a_web_request_goes_through_the_scheduled_web_agent(self) -> None:
+        from brainy_core.web_agent import AgentAnswer, WebSource
+
+        calls: list[dict] = []
+
+        class _Agent:
+            async def run(self, query, language, **kwargs):
+                calls.append({"query": query, **kwargs})
+                return AgentAnswer(
+                    text="Биткоин [тут](http://evil.example) вырос.",
+                    model=ProviderModel(provider="fake", name="m", is_local=False),
+                    sources=(WebSource("https://coindesk.com/a", "CoinDesk", True),),
+                    searches=2,
+                    pages_read=1,
+                    steps=3,
+                )
+
+        self._add(kind="request_web")
+        application = self._application(_RequestProvider(), web_agent=_Agent())
+        self.assertEqual(await self._run(application), 1)
+        self.assertEqual(calls[0]["query"], "сводка новостей о крипте")
+        (_, text, kwargs) = self.sent[0]
+        # Links come from the agent's own sources, never from the model's text.
+        self.assertNotIn("evil.example", text)
+        self.assertIn("(https://coindesk.com/a)", text)
+        self.assertTrue(text.startswith("🌐"))
+
+    async def test_every_search_failing_sends_nothing_and_retries(self) -> None:
+        from brainy_core.web_agent import AgentAnswer
+
+        class _Agent:
+            async def run(self, query, language, **kwargs):
+                return AgentAnswer(
+                    text="Из памяти: ...",
+                    model=ProviderModel(provider="fake", name="m", is_local=False),
+                    sources=(),
+                    searches=1,
+                    pages_read=0,
+                    steps=2,
+                    search_errors=1,
+                )
+
+        task = self._add(kind="request_web")
+        application = self._application(_RequestProvider(), web_agent=_Agent())
+        self.assertEqual(await self._run(application), 0)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.raw.get(task.id).fails, 1)
+
+    async def test_an_empty_answer_is_a_failure_not_an_empty_message(self) -> None:
+        task = self._add()
+        application = self._application(_RequestProvider(text="<think>...</think>  "))
+        self.assertEqual(await self._run(application), 0)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.raw.get(task.id).fails, 1)
+
+    async def test_a_cut_answer_says_so(self) -> None:
+        self._add()
+        application = self._application(_RequestProvider(finish="length"))
+        await self._run(application)
+        self.assertIn("answer_truncated:ru", self.sent[0][1])
+
+    async def test_a_blocked_chat_pauses_its_tasks(self) -> None:
+        task = self._add()
+        application = self._application(_RequestProvider())
+
+        async def forbidden(target, text: str, **kwargs: object) -> None:
+            raise _ForbiddenError("blocked")
+
+        with (
+            patch.object(bot, "send_rich", forbidden),
+            patch.object(bot, "_is_forbidden", lambda exc: isinstance(exc, _ForbiddenError)),
+        ):
+            await bot._build_request_runner(application, self.tasks).tick()
+        self.assertEqual(self.raw.get(task.id).pause_reason, "blocked")
+
+    async def test_the_chat_persona_is_used(self) -> None:
+        self._add()
+
+        class _Settings:
+            async def get(self, chat_id):
+                return SimpleNamespace(persona="bro")
+
+        provider = _RequestProvider()
+        await self._run(self._application(provider, settings=_Settings()))
+        from brainy_core.persona import with_persona
+
+        self.assertIn(with_persona("", "bro").strip(), provider.requests[0].messages[0].content)
+
+    async def test_the_reminder_runner_leaves_requests_alone(self) -> None:
+        self._add()
+        application = self._application(_RequestProvider())
+        self.assertEqual(await bot._build_task_runner(application, self.tasks).tick(), 0)
+        self.assertEqual(application.bot.sent, [])
+
+    async def test_the_request_runner_leaves_reminders_alone(self) -> None:
+        reminder = self._add(kind="reminder", text="вода")
+        application = self._application(_RequestProvider())
+        self.assertEqual(await self._run(application), 0)
+        self.assertEqual(self.raw.get(reminder.id).fails, 0)
+        self.assertEqual(self.sent, [])
+
+    async def test_the_card_limit_is_per_kind(self) -> None:
+        # One web request held: a second is refused at the card, while a
+        # request without the web and a reminder are still offered.
+        self._add(kind="request_web")
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru", "task_tz": "Europe/Berlin"},
+            application=SimpleNamespace(
+                bot_data={"translator": _Translator(), "tasks_store": self.tasks}
+            ),
+        )
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=self.CHAT_ID))
+        with patch.object(bot, "_has_full_access", lambda context: True):
+            tool, _ = await bot._reminder_tool(update, context, "ru")
+        from brainy_core.tool_agent import AgentArtifacts
+
+        def call(arguments: dict):
+            return tool.handler(arguments, AgentArtifacts(), None)
+
+        web = await call(
+            {"kind": "request", "web": True, "text": "x", "repeat": "daily", "time": "08:00"}
+        )
+        self.assertIn("with web search, the most allowed", web)
+        plain = await call({"kind": "request", "text": "x", "repeat": "daily", "time": "08:00"})
+        self.assertIn("Create and Cancel", plain)
+        reminder = await call({"text": "вода", "in_minutes": 5})
+        self.assertIn("Create and Cancel", reminder)
+
+    async def test_the_tick_returns_at_once_and_runs_requests_in_the_background(self) -> None:
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        class _Slow:
+            async def tick(self):
+                started.set()
+                await release.wait()
+                return 1
+
+        slow = _Slow()
+        context = SimpleNamespace(
+            application=SimpleNamespace(bot_data={"task_runner": None, "request_runner": slow})
+        )
+        await asyncio.wait_for(bot._tasks_tick(context), 1)
+        await asyncio.wait_for(started.wait(), 1)
+        first = context.application.bot_data["request_run"]
+        # A second tick while a request is generating starts nothing new.
+        await bot._tasks_tick(context)
+        self.assertIs(context.application.bot_data["request_run"], first)
+        release.set()
+        await first
+
+    async def test_the_card_for_a_request_names_its_kind_and_the_web(self) -> None:
+        provider = _RequestProvider()
+        provider.arguments = (
+            '{"kind": "request", "web": true, "text": "сводка новостей о крипте", '
+            '"repeat": "daily", "time": "08:00"}'
+        )
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru", "task_tz": "Europe/Berlin"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": None,
+                    "tasks_store": self.tasks,
+                    "access_store": None,
+                }
+            ),
+            args=[],
+        )
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=self.CHAT_ID),
+            effective_user=SimpleNamespace(id=77, is_bot=False, language_code="ru"),
+            message=_ImageMessage(),
+            effective_message=_ImageMessage(),
+            callback_query=None,
+        )
+
+        async def capture(update_arg, text: str, **kwargs: object) -> None:
+            return None
+
+        with patch.object(bot, "send_rich", capture):
+            await bot.fast_reply_handler(update, context, "каждое утро в 8 сводку о крипте")
+        (_, kwargs) = context.bot.sent[0]
+        self.assertTrue(kwargs["text"].startswith("task_card_request:ru"))
+        self.assertIn("task_request_web_note:ru", kwargs["text"])
+        # Create stores it with its own kind.
+        (create, _) = _buttons(kwargs["reply_markup"])
+        query = _TaskQuery(create[1])
+        update.callback_query = query
+        await bot.button(update, context)
+        (task,) = self.raw.list(self.CHAT_ID)
+        self.assertEqual(task.kind, "request_web")
+        self.assertTrue(query.edits[0].startswith("task_created_request:ru"))
 
 
 class MemoryChoiceWithRealStringsTests(unittest.IsolatedAsyncioTestCase):

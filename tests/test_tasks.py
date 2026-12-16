@@ -423,7 +423,7 @@ class TaskStoreTests(_StoreCase):
         self.store = TaskStore(self.path)
         self.assertEqual(self.store.get(task.id).text, "позвонить в банк")
 
-    def test_the_file_holds_nothing_but_tasks_and_zones(self) -> None:
+    def test_the_file_holds_nothing_but_tasks_zones_and_run_times(self) -> None:
         conn = sqlite3.connect(self.path)
         try:
             tables = {
@@ -433,7 +433,14 @@ class TaskStoreTests(_StoreCase):
             }
         finally:
             conn.close()
-        self.assertEqual(tables, {"tasks", "task_prefs"})
+        self.assertEqual(tables, {"tasks", "task_prefs", "task_runs"})
+        # The run log holds no text: chat, kind and a time.
+        conn = sqlite3.connect(self.path)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(task_runs)")}
+        finally:
+            conn.close()
+        self.assertEqual(columns, {"chat_id", "kind", "at"})
 
 
 class TaskRunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -640,3 +647,205 @@ class TaskRunnerTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScheduledRequestRunTests(unittest.IsolatedAsyncioTestCase):
+    """Generated kinds: the daily run allowance, counted per chat, not per task."""
+
+    def setUp(self) -> None:
+        from brainy_core.tasks import KIND_REQUEST, KIND_REQUEST_WEB
+
+        self.REQUEST, self.WEB = KIND_REQUEST, KIND_REQUEST_WEB
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raw = TaskStore(f"{self.tmp.name}/tasks.sqlite3")
+        self.store = AsyncTaskStore(self.raw)
+        self.now = NOW
+        self.sent: list[int] = []
+        self.skipped: list[int] = []
+        self.failures: list[Exception] = []
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.raw.close)
+
+    def add(self, kind: str, chat_id: int = 1, hour: int = 7):
+        return self.raw.add(
+            chat_id,
+            kind,
+            "сводка новостей о крипте",
+            Schedule(repeat="daily", hour=hour, minute=0),
+            BERLIN,
+            "ru",
+            now=self.now,
+        )
+
+    def due(self, task) -> None:
+        self.raw._conn.execute(
+            "UPDATE tasks SET next_run = ? WHERE id = ?", (self.now - 1, task.id)
+        )
+
+    def runner(self, **kwargs) -> TaskRunner:
+        from brainy_core.tasks import KINDS_GENERATED
+
+        async def send(task) -> None:
+            if self.failures:
+                raise self.failures.pop(0)
+            self.sent.append(task.id)
+
+        async def has_access(chat_id: int) -> bool:
+            return True
+
+        async def on_skipped(task) -> None:
+            self.skipped.append(task.id)
+
+        return TaskRunner(
+            self.store,
+            send=send,
+            has_access=has_access,
+            on_skipped=on_skipped,
+            clock=lambda: self.now,
+            kinds=kwargs.pop("kinds", KINDS_GENERATED),
+            **kwargs,
+        )
+
+    def test_limits_are_one_with_web_and_two_without(self) -> None:
+        from brainy_core.tasks import DAILY_RUNS, LIMITS
+
+        self.assertEqual((LIMITS[self.WEB], LIMITS[self.REQUEST]), (1, 2))
+        self.assertEqual((DAILY_RUNS[self.WEB], DAILY_RUNS[self.REQUEST]), (1, 2))
+        self.assertIsNotNone(self.add(self.WEB))
+        self.assertIsNone(self.add(self.WEB))
+        self.assertIsNotNone(self.add(self.REQUEST))
+        self.assertIsNotNone(self.add(self.REQUEST))
+        self.assertIsNone(self.add(self.REQUEST))
+        # Reminders have their own ten.
+        self.assertIsNotNone(self.add("reminder"))
+
+    async def test_a_daily_request_runs_every_day(self) -> None:
+        task = self.add(self.WEB)
+        runner = self.runner()
+        for _ in range(3):
+            self.now = self.raw.get(task.id).next_run + 1
+            await runner.tick()
+            await runner.tick()
+        self.assertEqual(self.sent, [task.id] * 3)
+        self.assertEqual(self.skipped, [])
+
+    async def test_deleting_and_setting_again_does_not_buy_a_second_run(self) -> None:
+        first = self.add(self.WEB)
+        self.due(first)
+        runner = self.runner()
+        self.assertEqual(await runner.tick(), 1)
+        self.raw.delete(1, first.id)
+        second = self.add(self.WEB)
+        self.due(second)
+        self.assertEqual(await runner.tick(), 0)
+        self.assertEqual(self.sent, [first.id])
+        self.assertEqual(self.skipped, [second.id])
+        # The skipped task stays and comes back at its next time.
+        self.assertGreater(self.raw.get(second.id).next_run, self.now)
+
+    async def test_two_requests_without_web_run_the_same_day_a_third_kind_is_separate(
+        self,
+    ) -> None:
+        a, b, web = self.add(self.REQUEST), self.add(self.REQUEST), self.add(self.WEB)
+        for task in (a, b, web):
+            self.due(task)
+        self.assertEqual(await self.runner().tick(), 3)
+        self.assertEqual(sorted(self.sent), sorted([a.id, b.id, web.id]))
+
+    async def test_the_allowance_is_per_chat(self) -> None:
+        mine, theirs = self.add(self.WEB, chat_id=1), self.add(self.WEB, chat_id=2)
+        self.due(mine)
+        self.due(theirs)
+        self.assertEqual(await self.runner().tick(), 2)
+
+    async def test_the_window_frees_up_after_twenty_hours(self) -> None:
+        from brainy_core.tasks import RUN_WINDOW_SECONDS
+
+        self.assertTrue(self.raw.start_run(1, self.WEB, now=self.now))
+        self.assertFalse(self.raw.start_run(1, self.WEB, now=self.now + RUN_WINDOW_SECONDS - 60))
+        self.assertTrue(self.raw.start_run(1, self.WEB, now=self.now + RUN_WINDOW_SECONDS + 1))
+
+    def test_a_run_holds_the_allowance_for_most_of_a_day_not_a_whole_one(self) -> None:
+        # Fixed numbers on purpose: hours later the run still counts, and the
+        # next morning's run (a little under 24 h later when the last one was
+        # late) is allowed.
+        self.assertTrue(self.raw.start_run(1, self.WEB, now=self.now))
+        self.assertFalse(self.raw.start_run(1, self.WEB, now=self.now + 3 * 3600))
+        self.assertFalse(self.raw.start_run(1, self.WEB, now=self.now + 12 * 3600))
+        self.assertTrue(self.raw.start_run(1, self.WEB, now=self.now + 23 * 3600))
+
+    async def test_a_retry_is_the_same_run_not_a_new_one(self) -> None:
+        task = self.add(self.WEB)
+        self.due(task)
+        self.failures.append(RuntimeError("provider down"))
+        runner = self.runner()
+        self.assertEqual(await runner.tick(), 0)
+        self.assertEqual(self.raw.get(task.id).fails, 1)
+        self.now = self.raw.get(task.id).next_run + 1
+        self.assertEqual(await runner.tick(), 1)
+        self.assertEqual(self.sent, [task.id])
+        self.assertEqual(self.skipped, [])
+
+    async def test_failing_three_times_pauses_and_uses_one_run(self) -> None:
+        from brainy_core.tasks import MAX_FAILS
+
+        task = self.add(self.WEB)
+        self.due(task)
+        runner = self.runner()
+        for _ in range(MAX_FAILS):
+            self.failures.append(RuntimeError("provider down"))
+            await runner.tick()
+            self.now = (self.raw.get(task.id).next_run or self.now) + 1
+        self.assertEqual(self.raw.get(task.id).status, "paused")
+        used = self.raw._conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0]
+        self.assertEqual(used, 1)
+
+    async def test_a_reminder_runner_never_takes_a_request_and_back(self) -> None:
+        from brainy_core.tasks import KIND_REMINDER
+
+        request = self.add(self.REQUEST)
+        reminder = self.add(KIND_REMINDER)
+        self.due(request)
+        self.due(reminder)
+        self.assertEqual(await self.runner(kinds=(KIND_REMINDER,)).tick(), 1)
+        self.assertEqual(self.sent, [reminder.id])
+        self.assertEqual(await self.runner().tick(), 1)
+        self.assertEqual(self.sent, [reminder.id, request.id])
+
+    async def test_reminders_never_touch_the_run_log(self) -> None:
+        from brainy_core.tasks import KIND_REMINDER
+
+        for _ in range(5):
+            self.due(self.add(KIND_REMINDER))
+        await self.runner(kinds=(KIND_REMINDER,)).tick()
+        self.assertEqual(len(self.sent), 5)
+        self.assertEqual(self.raw._conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0], 0)
+
+    async def test_the_run_log_is_purged_after_the_window(self) -> None:
+        from brainy_core.tasks import RUN_WINDOW_SECONDS
+
+        self.raw.start_run(1, self.WEB, now=self.now)
+        self.raw.purge(now=self.now + RUN_WINDOW_SECONDS + 1)
+        self.assertEqual(self.raw._conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0], 0)
+
+    async def test_a_blocked_chat_on_the_skip_notice_pauses_everything(self) -> None:
+        from brainy_core.tasks import TaskBlocked
+
+        task = self.add(self.WEB)
+        self.raw.start_run(1, self.WEB, now=self.now)
+        self.due(task)
+
+        async def blocked(task) -> None:
+            raise TaskBlocked
+
+        async def send(task) -> None:
+            self.sent.append(task.id)
+
+        async def ok(chat_id: int) -> bool:
+            return True
+
+        runner = TaskRunner(
+            self.store, send=send, has_access=ok, on_skipped=blocked, clock=lambda: self.now
+        )
+        await runner.tick()
+        self.assertEqual(self.raw.get(task.id).pause_reason, "blocked")

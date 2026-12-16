@@ -23,7 +23,7 @@ from brainy_core.reply_language import reply_language_rule
 def tool_rules(*, can_draw: bool, can_send_file: bool, reminder_rule: str = "") -> list[str]:
     """When to call generate_image / send_file, and what to say afterwards.
 
-    ``reminder_rule`` is the ready sentence for schedule_reminder (it carries the
+    ``reminder_rule`` is the ready sentence for schedule_task (it carries the
     user's clock, so the caller builds it); empty when the tool is not offered.
     """
 
@@ -81,7 +81,8 @@ def build_system_prompt(
 
     if reminder_rule:
         parts.append(
-            "You have the tool schedule_reminder: it offers the user a reminder to confirm."
+            "You have the tool schedule_task: it offers the user a reminder or a scheduled "
+            "request to confirm."
         )
         parts.append(reminder_rule)
     rules = tool_rules(can_draw=can_draw, can_send_file=can_send_file)

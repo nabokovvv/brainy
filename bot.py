@@ -62,6 +62,7 @@ from brainy_core.persona import (
     DEFAULT_PERSONA,
     is_valid_persona,
 )
+from types import SimpleNamespace
 from brainy_core.memory import (
     BUDGET_LABEL_KEY,
     MEMORY_BUDGET_OPTIONS,
@@ -131,15 +132,24 @@ from brainy_core.access import (
     find_codes,
     normalize_code,
 )
+from brainy_core.task_run import (
+    SCHEDULED_MAX_PAGE_READS,
+    SCHEDULED_MAX_SEARCHES,
+    run_plain,
+    run_with_web,
+)
 from brainy_core.task_tool import (
     PROPOSE_LIMIT,
     PROPOSE_SHOWN,
-    ReminderDraft,
-    reminder_agent_tool,
-    reminder_rule,
+    TaskDraft,
+    task_agent_tool,
+    task_rule,
 )
 from brainy_core.tasks import (
     KIND_REMINDER,
+    KIND_REQUEST,
+    KIND_REQUEST_WEB,
+    KINDS_GENERATED,
     PAUSE_ACCESS,
     PAUSE_USER,
     REPEAT_ONCE,
@@ -994,14 +1004,31 @@ def _task_phrase(context: ContextTypes.DEFAULT_TYPE, lang: str):
     return lambda key, **values: translator.get_string(key, lang, **values)
 
 
+# Card and confirmation keys per kind: (card, created).
+_TASK_CARD_KEYS = {
+    KIND_REMINDER: ("task_card", "task_created"),
+    KIND_REQUEST: ("task_card_request", "task_created_request"),
+    KIND_REQUEST_WEB: ("task_card_request", "task_created_request"),
+}
+
+
 def _task_card_text(
-    context: ContextTypes.DEFAULT_TYPE, lang: str, key: str, draft: ReminderDraft
+    context: ContextTypes.DEFAULT_TYPE, lang: str, key: str, draft: TaskDraft
 ) -> str:
     phrase = _task_phrase(context, lang)
     now = time.time()
+    card, created = _TASK_CARD_KEYS[draft.kind]
     text = phrase(
-        key, text=draft.text, when=describe_task(draft.schedule, draft.tz, phrase, now=now)
+        card if key == "task_card" else created,
+        text=draft.text,
+        when=describe_task(draft.schedule, draft.tz, phrase, now=now),
     )
+    if draft.kind in KINDS_GENERATED:
+        # Which allowance it uses, and that it arrives "around" its time: runs
+        # due together go out one after another.
+        text += "\n" + phrase(
+            "task_request_web_note" if draft.kind == KIND_REQUEST_WEB else "task_request_note"
+        )
     if draft.tz:
         # The user's own clock, so a wrongly guessed zone is caught before Create.
         local = datetime.fromtimestamp(now, ZoneInfo(draft.tz))
@@ -1009,7 +1036,7 @@ def _task_card_text(
     return text
 
 
-def _task_drafts(context: ContextTypes.DEFAULT_TYPE) -> dict[str, tuple[ReminderDraft, float]]:
+def _task_drafts(context: ContextTypes.DEFAULT_TYPE) -> dict[str, tuple[TaskDraft, float]]:
     drafts = context.chat_data.setdefault("task_drafts", {})
     now = time.time()
     for key in [key for key, (_, made) in drafts.items() if now - made > _TASK_DRAFT_SECONDS]:
@@ -1018,7 +1045,7 @@ def _task_drafts(context: ContextTypes.DEFAULT_TYPE) -> dict[str, tuple[Reminder
 
 
 async def _reminder_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, lang: str):
-    """The schedule_reminder tool for this request and its prompt rule, or ``(None, "")``."""
+    """The schedule_task tool for this request and its prompt rule, or ``(None, "")``."""
 
     store = _tasks_store(context)
     if store is None or not _has_full_access(context):
@@ -1030,8 +1057,8 @@ async def _reminder_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, lan
         logger.error("Task zone lookup failed type=%s", type(exc).__name__)
         return None, ""
 
-    async def propose(draft: ReminderDraft) -> str:
-        if await store.call("count", chat_id, KIND_REMINDER) >= TASK_LIMITS[KIND_REMINDER]:
+    async def propose(draft: TaskDraft) -> str:
+        if await store.call("count", chat_id, draft.kind) >= TASK_LIMITS[draft.kind]:
             return PROPOSE_LIMIT
         drafts = _task_drafts(context)
         while len(drafts) >= _TASK_MAX_DRAFTS:
@@ -1064,13 +1091,13 @@ async def _reminder_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, lan
 
     local = datetime.fromtimestamp(time.time(), ZoneInfo(known_tz or "UTC"))
     return (
-        reminder_agent_tool(propose, known_tz=known_tz),
-        reminder_rule(known_tz, f"{local:%Y-%m-%d %H:%M, %A}"),
+        task_agent_tool(propose, known_tz=known_tz),
+        task_rule(known_tz, f"{local:%Y-%m-%d %H:%M, %A}"),
     )
 
 
 async def _tasks_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: str):
-    """The /tasks message: every reminder with its pause and delete buttons."""
+    """The /tasks message: every task with its pause and delete buttons."""
 
     translator = context.application.bot_data["translator"]
     phrase = _task_phrase(context, lang)
@@ -1080,14 +1107,23 @@ async def _tasks_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: st
         text = translator.get_string("task_list_empty", lang)
     else:
         now = time.time()
+        held = {kind: sum(task.kind == kind for task in tasks) for kind in TASK_LIMITS}
         lines = [
             translator.get_string(
-                "task_list_title", lang, count=len(tasks), limit=TASK_LIMITS[KIND_REMINDER]
+                "task_list_title",
+                lang,
+                reminders=held[KIND_REMINDER],
+                reminder_limit=TASK_LIMITS[KIND_REMINDER],
+                requests=held[KIND_REQUEST],
+                request_limit=TASK_LIMITS[KIND_REQUEST],
+                web=held[KIND_REQUEST_WEB],
+                web_limit=TASK_LIMITS[KIND_REQUEST_WEB],
             )
         ]
         for number, task in enumerate(tasks, start=1):
             paused = task.status == STATUS_PAUSED
             mark = ("🔒 " if task.pause_reason == PAUSE_ACCESS else "⏸ ") if paused else ""
+            mark += _TASK_KIND_MARK[task.kind]
             shown = task.text if len(task.text) <= 80 else task.text[:79] + "…"
             when = describe_task(task.schedule, task.tz, phrase, now=now)
             lines.append(f"\n{number}. {mark}{shown}\n     {when}")
@@ -1112,8 +1148,11 @@ async def _tasks_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: st
     return text, InlineKeyboardMarkup(rows)
 
 
+_TASK_KIND_MARK = {KIND_REMINDER: "⏰ ", KIND_REQUEST: "🗓 ", KIND_REQUEST_WEB: "🌐 "}
+
+
 async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/tasks: the chat's reminders in one message."""
+    """/tasks: the chat's tasks in one message."""
 
     chat_id = update.effective_chat.id
     await _ensure_settings_loaded(context, chat_id)
@@ -1178,15 +1217,16 @@ async def _handle_task_callback(
             return
         now = time.time()
         task = await store.call(
-            "add", chat_id, KIND_REMINDER, draft.text, draft.schedule, draft.tz, lang, now=now
+            "add", chat_id, draft.kind, draft.text, draft.schedule, draft.tz, lang, now=now
         )
         if task is None:
             late = draft.schedule.repeat == REPEAT_ONCE and draft.schedule.at <= now
+            limit_key = "task_limit" if draft.kind == KIND_REMINDER else "task_limit_request"
             await query.answer(
                 text=translator.get_string(
-                    "task_expired" if late else "task_limit",
+                    "task_expired" if late else limit_key,
                     lang,
-                    limit=TASK_LIMITS[KIND_REMINDER],
+                    limit=TASK_LIMITS[draft.kind],
                 ),
                 show_alert=True,
             )
@@ -1201,7 +1241,7 @@ async def _handle_task_callback(
         # reminder really exists.
         add_turn(
             chat_id,
-            ChatMessage(role="user", content="[pressed Create on the reminder card]"),
+            ChatMessage(role="user", content="[pressed Create on the task card]"),
             ChatMessage(role="assistant", content=created),
         )
         logger.info(
@@ -1242,11 +1282,58 @@ async def _handle_task_callback(
     await query.answer()
 
 
-def _build_task_runner(application, store: AsyncTaskStore) -> TaskRunner:
-    """The runner wired to this bot: plain sends, no model call."""
+def _is_forbidden(exc: BaseException) -> bool:
+    forbidden = getattr(telegram.error, "Forbidden", None)
+    return forbidden is not None and isinstance(exc, forbidden)
+
+
+def _task_off_keyboard(translator, task: Task):
+    """The "turn off" button under a repeating task's message; none for a one-off."""
+
+    if task.schedule.repeat == REPEAT_ONCE:
+        return None
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    translator.get_string("task_button_off", task.lang),
+                    callback_data=f"{ACTION_TASK_OFF}{task.id}",
+                )
+            ]
+        ]
+    )
+
+
+async def _task_has_access(application, chat_id: int) -> bool:
+    access = application.bot_data.get("access_store")
+    return access is None or await access.paid_until(chat_id) > time.time()
+
+
+def _task_notice(application, key: str):
+    """A plain message about a task (paused, skipped); Forbidden becomes TaskBlocked."""
 
     translator = application.bot_data["translator"]
-    forbidden = getattr(telegram.error, "Forbidden", None)
+
+    async def notice(task: Task) -> None:
+        try:
+            await _send_with_retry(
+                lambda: application.bot.send_message(
+                    chat_id=task.chat_id,
+                    text=translator.get_string(key, task.lang, text=task.text),
+                )
+            )
+        except Exception as exc:
+            if _is_forbidden(exc):
+                raise TaskBlocked from exc
+            raise
+
+    return notice
+
+
+def _build_task_runner(application, store: AsyncTaskStore) -> TaskRunner:
+    """The reminder runner: plain sends, no model call. It also does the housekeeping."""
+
+    translator = application.bot_data["translator"]
 
     async def send_plain(chat_id: int, text: str, keyboard=None) -> None:
         try:
@@ -1256,25 +1343,13 @@ def _build_task_runner(application, store: AsyncTaskStore) -> TaskRunner:
                 )
             )
         except Exception as exc:
-            if forbidden is not None and isinstance(exc, forbidden):
+            if _is_forbidden(exc):
                 raise TaskBlocked from exc
             raise
 
     async def send(task: Task) -> None:
-        keyboard = None
-        if task.schedule.repeat != REPEAT_ONCE:
-            keyboard = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            translator.get_string("task_button_off", task.lang),
-                            callback_data=f"{ACTION_TASK_OFF}{task.id}",
-                        )
-                    ]
-                ]
-            )
         message = f"⏰ {task.text}"
-        await send_plain(task.chat_id, message, keyboard)
+        await send_plain(task.chat_id, message, _task_off_keyboard(translator, task))
         # So "move it an hour later" or "what was that about" has something to refer to.
         add_turn(
             task.chat_id,
@@ -1283,25 +1358,169 @@ def _build_task_runner(application, store: AsyncTaskStore) -> TaskRunner:
         )
 
     async def has_access(chat_id: int) -> bool:
-        access = application.bot_data.get("access_store")
-        return access is None or await access.paid_until(chat_id) > time.time()
+        return await _task_has_access(application, chat_id)
 
-    async def on_paused(task: Task) -> None:
-        await send_plain(
-            task.chat_id, translator.get_string("task_paused_error", task.lang, text=task.text)
+    return TaskRunner(
+        store,
+        send=send,
+        has_access=has_access,
+        on_paused=_task_notice(application, "task_paused_error"),
+        kinds=(KIND_REMINDER,),
+    )
+
+
+class TaskRunFailed(RuntimeError):
+    """A scheduled request produced nothing worth sending; the runner retries it."""
+
+
+class _ChatTarget:
+    """What ``send_rich`` replies to when no message started the turn: the chat itself."""
+
+    def __init__(self, bot, chat_id: int) -> None:
+        self._bot = bot
+        self._chat_id = chat_id
+
+    async def reply_text(self, text: str, **kwargs):
+        kwargs.pop("do_quote", None)
+        return await self._bot.send_message(chat_id=self._chat_id, text=text, **kwargs)
+
+    async def reply_document(self, document, **kwargs):
+        kwargs.pop("do_quote", None)
+        return await self._bot.send_document(chat_id=self._chat_id, document=document, **kwargs)
+
+
+async def _task_persona(application, chat_id: int) -> str:
+    repo = application.bot_data.get("settings_repo")
+    if repo is None:
+        return DEFAULT_PERSONA
+    try:
+        settings = await repo.get(chat_id)
+    except Exception as exc:
+        logger.warning("Task persona lookup failed type=%s", type(exc).__name__)
+        return DEFAULT_PERSONA
+    persona = getattr(settings, "persona", DEFAULT_PERSONA) if settings else DEFAULT_PERSONA
+    return persona if is_valid_persona(persona) else DEFAULT_PERSONA
+
+
+def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
+    """The runner for scheduled requests: one model call (and up to two searches) each.
+
+    It runs apart from the reminder runner, so a generation that takes a minute
+    never holds a reminder back, and it runs one request at a time: one model
+    call in flight, whatever the queue holds.
+    """
+
+    translator = application.bot_data["translator"]
+
+    async def send(task: Task) -> None:
+        provider = application.bot_data.get("inference_provider")
+        if provider is None:
+            raise TaskRunFailed("no provider")
+        gate = application.bot_data.get("llm_semaphore")
+        local = datetime.fromtimestamp(time.time(), ZoneInfo(task.tz or "UTC"))
+        now_text = f"{local:%Y-%m-%d %H:%M, %A}" + ("" if task.tz else " UTC")
+        persona = await _task_persona(application, task.chat_id)
+        web_agent = application.bot_data.get("task_web_agent")
+        started = time.perf_counter()
+        if task.kind == KIND_REQUEST_WEB and web_agent is not None:
+            answer = await run_with_web(
+                web_agent, task.text, task.lang, persona=persona, now_text=now_text, llm_gate=gate
+            )
+        else:
+            answer = await run_plain(
+                provider, task.text, task.lang, persona=persona, now_text=now_text, llm_gate=gate
+            )
+        if not answer.text or answer.web_failed:
+            # Nothing fresh to send: the runner retries, and pauses the task
+            # after MAX_FAILS with a notice.
+            raise TaskRunFailed("empty" if not answer.text else "web")
+
+        # A web answer is untrusted content: links come from the agent only.
+        body = sanitize_untrusted_markdown(
+            answer.text, neutralize_plain_urls=task.kind == KIND_REQUEST_WEB
+        )
+        body = _with_cut_note(
+            _close_dangling_code_fence(body), answer.truncated, translator, task.lang
+        )
+        shown_text = task.text if len(task.text) <= 120 else task.text[:119] + "…"
+        icon = "🌐" if task.kind == KIND_REQUEST_WEB else "🗓"
+        # No markdown around the user's own text: a "_" or "*" in it must not
+        # turn the rest of the message italic.
+        message = f"{icon} {shown_text}\n\n{body}"
+        sources = answer.sources[:_AGENT_SOURCE_LIMIT]
+        if sources:
+            message += "\n\n" + "\n".join(
+                f"{index}. [{_display_host(source.url)}]({source.url})"
+                for index, source in enumerate(sources, start=1)
+            )
+        target = SimpleNamespace(effective_message=_ChatTarget(application.bot, task.chat_id))
+        try:
+            await send_rich(
+                target,
+                message,
+                reply_markup=_task_off_keyboard(translator, task),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as exc:
+            if _is_forbidden(exc):
+                raise TaskBlocked from exc
+            raise
+        # So "tell me more about the second item" has something to refer to.
+        add_turn(
+            task.chat_id,
+            ChatMessage(role="user", content=f"[scheduled request ran] {task.text}"),
+            ChatMessage(role="assistant", content=body),
+        )
+        logger.info(
+            "Scheduled request answered id=%s kind=%s model=%s searches=%s latency_ms=%.0f",
+            task.id,
+            task.kind,
+            answer.model_name,
+            answer.searches,
+            (time.perf_counter() - started) * 1000,
         )
 
-    return TaskRunner(store, send=send, has_access=has_access, on_paused=on_paused)
+    async def has_access(chat_id: int) -> bool:
+        return await _task_has_access(application, chat_id)
+
+    return TaskRunner(
+        store,
+        send=send,
+        has_access=has_access,
+        on_paused=_task_notice(application, "task_paused_error"),
+        on_skipped=_task_notice(application, "task_skipped_limit"),
+        kinds=KINDS_GENERATED,
+        housekeeping=False,
+        # Up to ten requests one after another per background run; a tick that
+        # finds the run still going leaves it alone.
+        batch=10,
+    )
 
 
 async def _tasks_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
     runner = context.application.bot_data.get("task_runner")
-    if runner is None:
+    if runner is not None:
+        try:
+            await runner.tick()
+        except Exception as exc:
+            logger.error("Task tick failed type=%s", type(exc).__name__)
+    # Scheduled requests take tens of seconds each: they run in the background,
+    # one at a time, so this job always returns at once and a reminder tick is
+    # never skipped while a request is being generated.
+    requests = context.application.bot_data.get("request_runner")
+    if requests is None:
         return
+    running = context.application.bot_data.get("request_run")
+    if running is not None and not running.done():
+        return
+    context.application.bot_data["request_run"] = asyncio.create_task(_run_requests(requests))
+
+
+async def _run_requests(runner: TaskRunner) -> None:
     try:
         await runner.tick()
     except Exception as exc:
-        logger.error("Task tick failed type=%s", type(exc).__name__)
+        logger.error("Scheduled request tick failed type=%s", type(exc).__name__)
 
 
 async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3491,6 +3710,9 @@ async def main_async() -> None:
     application.bot_data["task_runner"] = (
         _build_task_runner(application, tasks_store) if tasks_store is not None else None
     )
+    application.bot_data["request_runner"] = (
+        _build_request_runner(application, tasks_store) if tasks_store is not None else None
+    )
     logger.info("Reminders enabled=%s", tasks_store is not None)
     application.bot_data["feedback_chat_ids"] = config.SETTINGS.feedback_chat_ids
     application.bot_data["request_queue"] = request_queue
@@ -3522,6 +3744,23 @@ async def main_async() -> None:
         )
     application.bot_data["web_agent"] = web_agent
     logger.info("Web agent enabled=%s", web_agent is not None)
+    # Scheduled requests with web search: the owner's budget is one or two
+    # searches a run, and fewer pages read keep a run's memory small.
+    application.bot_data["task_web_agent"] = (
+        WebAgent(
+            inference_provider,
+            search_provider,
+            page_loader=page_fetcher.load if page_fetcher else None,
+            max_steps=4,
+            max_searches=SCHEDULED_MAX_SEARCHES,
+            max_page_reads=SCHEDULED_MAX_PAGE_READS,
+            auto_read_pages=2,
+        )
+        if tasks_store is not None
+        and search_provider is not None
+        and getattr(inference_provider, "supports_tools", False)
+        else None
+    )
 
     image_generator = None
     image_budget = None
@@ -3579,7 +3818,7 @@ async def main_async() -> None:
             if access_store is not None:
                 commands.append(BotCommand("code", "Enter an access code"))
             if tasks_store is not None:
-                commands.append(BotCommand("tasks", "Reminders"))
+                commands.append(BotCommand("tasks", "Reminders and scheduled tasks"))
             if config.SETTINGS.feedback_chat_ids:
                 commands.append(BotCommand("feedback", "Write to the developer"))
             await application.bot.set_my_commands(commands)
@@ -3622,6 +3861,13 @@ async def main_async() -> None:
             if not w.done():
                 w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        request_run = application.bot_data.get("request_run")
+        if request_run is not None and not request_run.done():
+            # A request cut here is not run again: it was already claimed, so a
+            # repeating one comes back at its next time and a one-off is lost.
+            # Shutdown must not wait for a model call.
+            request_run.cancel()
+            await asyncio.gather(request_run, return_exceptions=True)
         if application.running:
             await _best_effort_cleanup("application.stop", application.stop)
         if inference_provider is not None:

@@ -1,8 +1,9 @@
 """Scheduled tasks: what a chat asked to receive later, and when it is due.
 
-This slice knows one kind, the reminder: the user's own text sent back at a
-time, with no model call. Generation on a schedule and page monitoring will be
-further kinds in the same table.
+Kinds: the reminder (the user's own text sent back at a time, no model call)
+and the scheduled request (the bot carries out a request at a time and sends
+the result; with or without web search). Page monitoring will be another kind
+in the same table.
 
 The task text is user content kept on disk by the owner's explicit decision: it
 lives until the task is deleted and is never logged. Nothing here imports
@@ -33,8 +34,19 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 KIND_REMINDER = "reminder"
+# A request the model carries out on a schedule; "_web" may search (at most
+# twice a run), the other answers from the model alone.
+KIND_REQUEST_WEB = "request_web"
+KIND_REQUEST = "request"
+KINDS_GENERATED = (KIND_REQUEST_WEB, KIND_REQUEST)
 # Tasks of one kind a chat may hold, paused ones included.
-LIMITS: Mapping[str, int] = {KIND_REMINDER: 10}
+LIMITS: Mapping[str, int] = {KIND_REMINDER: 10, KIND_REQUEST_WEB: 1, KIND_REQUEST: 2}
+# Runs of one kind a chat may start within RUN_WINDOW_SECONDS, whatever its
+# tasks are: deleting a task and setting it again must not buy another model
+# call or search. The window is a little under a day, so a daily task that runs
+# late one day, or an hour early across a DST change, still runs the next.
+DAILY_RUNS: Mapping[str, int] = {KIND_REQUEST_WEB: 1, KIND_REQUEST: 2}
+RUN_WINDOW_SECONDS = 20 * 3600.0
 
 REPEAT_ONCE = "once"
 REPEAT_DAILY = "daily"
@@ -329,6 +341,12 @@ CREATE TABLE IF NOT EXISTS task_prefs (
     tz TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_runs (
+    chat_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_runs_chat ON task_runs (chat_id, kind, at);
 """
 _COLUMNS = "id, chat_id, kind, text, schedule, tz, lang, next_run, status, pause_reason, fails"
 
@@ -508,17 +526,42 @@ class TaskStore:
                 "DELETE FROM tasks WHERE status = ? AND pause_reason = ? AND paused_at < ?",
                 (STATUS_PAUSED, PAUSE_ACCESS, now - ACCESS_PAUSE_KEEP_SECONDS),
             ).rowcount
+            conn.execute("DELETE FROM task_runs WHERE at < ?", (now - RUN_WINDOW_SECONDS,))
             return done + stale
 
         return self._write(run)
 
-    def due(self, now: float, limit: int = 20) -> list[Task]:
+    def due(self, now: float, limit: int = 20, kinds: tuple[str, ...] = ()) -> list[Task]:
+        """What is due, oldest first; only these ``kinds`` when given."""
+
+        where = ""
+        params: tuple = (STATUS_ACTIVE, now)
+        if kinds:
+            where = f" AND kind IN ({', '.join('?' * len(kinds))})"
+            params += tuple(kinds)
         rows = self._conn.execute(
-            f"SELECT {_COLUMNS} FROM tasks WHERE status = ? AND next_run <= ? "
+            f"SELECT {_COLUMNS} FROM tasks WHERE status = ? AND next_run <= ?{where} "
             "ORDER BY next_run, id LIMIT ?",
-            (STATUS_ACTIVE, now, limit),
+            (*params, limit),
         ).fetchall()
         return [_task(row) for row in rows]
+
+    def start_run(self, chat_id: int, kind: str, *, now: float) -> bool:
+        """Count one run of ``kind`` for the chat; ``False`` when the window is full."""
+
+        def run(conn: sqlite3.Connection) -> bool:
+            used = conn.execute(
+                "SELECT COUNT(*) FROM task_runs WHERE chat_id = ? AND kind = ? AND at > ?",
+                (chat_id, kind, now - RUN_WINDOW_SECONDS),
+            ).fetchone()[0]
+            if used >= DAILY_RUNS[kind]:
+                return False
+            conn.execute(
+                "INSERT INTO task_runs (chat_id, kind, at) VALUES (?, ?, ?)", (chat_id, kind, now)
+            )
+            return True
+
+        return self._write(run)
 
     def claim(self, task: Task, *, now: float) -> bool:
         """Move the task to its next run before it is sent, so it is sent once.
@@ -619,7 +662,15 @@ class TaskRunner:
     ``send`` delivers one task and raises ``TaskBlocked`` when the chat is gone
     for good; any other exception is a failure to retry. ``has_access`` says
     whether the chat may still have tasks run for it. ``on_paused`` tells the
-    chat that a task was paused after ``MAX_FAILS`` failures in a row.
+    chat that a task was paused after ``MAX_FAILS`` failures in a row;
+    ``on_skipped`` that a run was skipped because the chat used up its runs of
+    that kind (``DAILY_RUNS`` per ``RUN_WINDOW_SECONDS``). A run is counted when
+    it starts, the first time only: a retry after a failed send is the same
+    run, and ``MAX_FAILS`` bounds those.
+
+    ``kinds`` limits the runner to some kinds, so model calls can run apart
+    from reminders and a slow generation never holds a reminder back. Only the
+    runner with ``housekeeping`` purges and resumes.
     """
 
     def __init__(
@@ -629,15 +680,21 @@ class TaskRunner:
         send: Callable[[Task], Awaitable[None]],
         has_access: Callable[[int], Awaitable[bool]],
         on_paused: Callable[[Task], Awaitable[None]] | None = None,
+        on_skipped: Callable[[Task], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.time,
         batch: int = 20,
+        kinds: tuple[str, ...] = (),
+        housekeeping: bool = True,
     ) -> None:
         self._store = store
         self._send = send
         self._has_access = has_access
         self._on_paused = on_paused
+        self._on_skipped = on_skipped
         self._clock = clock
         self._batch = batch
+        self._kinds = tuple(kinds)
+        self._housekeeps = housekeeping
         self._busy = False
         self._housekept_at = 0.0
 
@@ -649,9 +706,10 @@ class TaskRunner:
             return 0
         self._busy = True
         try:
-            await self._housekeeping()
+            if self._housekeeps:
+                await self._housekeeping()
             sent = 0
-            for task in await self._store.call("due", self._clock(), self._batch):
+            for task in await self._store.call("due", self._clock(), self._batch, self._kinds):
                 sent += await self._run(task)
             return sent
         finally:
@@ -687,6 +745,17 @@ class TaskRunner:
         if late > MAX_LATE_SECONDS and task.schedule.repeat != REPEAT_ONCE:
             logger.info("Task skipped as too late id=%s kind=%s", task.id, task.kind)
             return 0
+        counted = task.kind in DAILY_RUNS and task.fails == 0
+        if counted and not await self._store.call("start_run", task.chat_id, task.kind, now=now):
+            logger.info("Task skipped, daily runs used id=%s kind=%s", task.id, task.kind)
+            if self._on_skipped is not None:
+                try:
+                    await self._on_skipped(task)
+                except TaskBlocked:
+                    await self._store.call("pause_chat", task.chat_id, PAUSE_BLOCKED, now=now)
+                except Exception as exc:
+                    logger.warning("Task skip notice failed type=%s", type(exc).__name__)
+            return 0
         try:
             await self._send(task)
         except TaskBlocked:
@@ -710,12 +779,23 @@ class TaskRunner:
                     logger.warning("Task pause notice failed type=%s", type(notice_exc).__name__)
             return 0
         await self._store.call("delivered", task.id)
-        logger.info("Task sent id=%s kind=%s late_s=%.0f", task.id, task.kind, late)
+        logger.info(
+            "Task sent id=%s kind=%s late_s=%.0f took_s=%.1f",
+            task.id,
+            task.kind,
+            late,
+            self._clock() - now,
+        )
         return 1
 
 
 __all__ = [
+    "DAILY_RUNS",
+    "RUN_WINDOW_SECONDS",
+    "KINDS_GENERATED",
     "KIND_REMINDER",
+    "KIND_REQUEST",
+    "KIND_REQUEST_WEB",
     "LIMITS",
     "MAX_TEXT_CHARS",
     "PAUSE_ACCESS",
