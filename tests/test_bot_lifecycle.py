@@ -3778,6 +3778,344 @@ class ScheduledRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(query.edits[0].startswith("task_created_request:ru"))
 
 
+class PageWatchRunTests(unittest.IsolatedAsyncioTestCase):
+    """Release 3: a page read once a day, the model asked only when its text changed."""
+
+    CHAT_ID = 7300
+    URL = "https://shop.example.com/iphone-16"
+    BEFORE = "Товар iPhone 16\nЦена: 79 990 ₽\n" + "Описание товара.\n" * 20
+    AFTER = "Товар iPhone 16\nЦена: 74 990 ₽\n" + "Описание товара.\n" * 20
+
+    def setUp(self) -> None:
+        import tempfile
+
+        from brainy_core.tasks import AsyncTaskStore, Schedule, TaskStore
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raw = TaskStore(f"{self.tmp.name}/tasks.sqlite3")
+        self.tasks = AsyncTaskStore(self.raw)
+        bot.clear(self.CHAT_ID)
+        self.addCleanup(bot.clear, self.CHAT_ID)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.raw.close)
+        task = self.raw.add(
+            self.CHAT_ID,
+            "monitor",
+            "цена iPhone 16",
+            Schedule(repeat="daily", hour=9),
+            "Europe/Berlin",
+            "ru",
+            now=time.time() - 120,
+            url=self.URL,
+            page=self.BEFORE,
+        )
+        self.task_id = task.id
+        self.pages: list = []
+        self.reads: list[str] = []
+
+    def _due(self) -> None:
+        self.raw._conn.execute(
+            "UPDATE tasks SET next_run = ? WHERE id = ?", (time.time() - 1, self.task_id)
+        )
+
+    def _application(self, provider):
+        return SimpleNamespace(
+            bot=_Bot(),
+            bot_data={
+                "translator": _Translator(),
+                "access_store": None,
+                "inference_provider": provider,
+                "llm_semaphore": asyncio.Semaphore(1),
+                "task_web_agent": None,
+                "settings_repo": None,
+                "page_client": object(),
+            },
+        )
+
+    async def _run(self, application, *pages) -> int:
+        from brainy_core.page_watch import PageText
+
+        queue = list(pages)
+        sent: list = []
+
+        async def fetch(session, url, retries=2, failure=None):
+            self.reads.append(url)
+            page = queue.pop(0)
+            if isinstance(page, str) and page.startswith("FAIL:"):
+                failure.append(page[5:])
+                return None
+            return page
+
+        def extract(html):
+            return PageText(html, False)
+
+        async def capture(target, text: str, **kwargs: object) -> None:
+            sent.append((target, text, kwargs))
+
+        self._due()
+        with (
+            patch.object(bot, "fetch_page", fetch),
+            patch.object(bot, "extract_text", extract),
+            patch.object(bot, "send_rich", capture),
+        ):
+            count = await bot._build_request_runner(application, self.tasks).tick()
+        self.sent = sent
+        return count
+
+    async def test_an_unchanged_page_costs_no_model_call_and_no_message(self) -> None:
+        provider = _RequestProvider()
+        application = self._application(provider)
+        self.raw.page_failed(self.task_id, now=time.time())
+        await self._run(application, self.BEFORE)
+        # Read fine: the failure streak is over.
+        self.assertEqual(self.raw.page(self.task_id).fails, 0)
+        self.assertEqual(self.reads, [self.URL])
+        self.assertEqual(provider.requests, [])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(application.bot.sent, [])
+        self.assertEqual(self.raw.get(self.task_id).status, "active")
+
+    async def test_a_change_that_matters_is_sent_with_the_page_link(self) -> None:
+        provider = _RequestProvider(
+            "Цена снизилась: 79 990 ₽ → 74 990 ₽. [купить](http://evil.example)"
+        )
+        application = self._application(provider)
+        self.assertEqual(await self._run(application, self.AFTER), 1)
+        (request,) = provider.requests
+        self.assertEqual(request.tools, ())
+        user = request.messages[1].content
+        self.assertIn("цена iPhone 16", user)
+        self.assertIn("Цена: 79 990 ₽", user)
+        self.assertIn("Цена: 74 990 ₽", user)
+        # Only the changed lines go to the model, not the page.
+        self.assertNotIn("Описание товара", user)
+        ((target, text, kwargs),) = self.sent
+        self.assertTrue(text.startswith("👁 цена iPhone 16"))
+        self.assertIn("74 990", text)
+        self.assertNotIn("evil.example", text)
+        self.assertIn(f"]({self.URL})", text)
+        self.assertEqual(
+            _buttons(kwargs["reply_markup"]), [("task_button_off:ru", f"TASK_OFF_{self.task_id}")]
+        )
+        self.assertEqual(self.raw.page(self.task_id).text, self.AFTER)
+        self.assertIn("74 990", bot.get_history(self.CHAT_ID, 10_000)[-1].content)
+
+    async def test_a_change_the_model_calls_nothing_is_kept_quiet_but_becomes_the_baseline(
+        self,
+    ) -> None:
+        provider = _RequestProvider("NOTHING")
+        application = self._application(provider)
+        await self._run(application, self.AFTER)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.raw.page(self.task_id).text, self.AFTER)
+        self.assertEqual(list(bot.get_history(self.CHAT_ID, 10_000)), [])
+
+    async def test_an_empty_answer_keeps_the_old_baseline_for_the_retry(self) -> None:
+        provider = _RequestProvider("")
+        await self._run(self._application(provider), self.AFTER)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.raw.page(self.task_id).text, self.BEFORE)
+        self.assertEqual(self.raw.get(self.task_id).fails, 1)
+
+    async def test_a_failed_send_keeps_the_old_baseline(self) -> None:
+        provider = _RequestProvider("Цена снизилась.")
+        application = self._application(provider)
+
+        async def broken(*args, **kwargs):
+            raise RuntimeError("telegram down")
+
+        from brainy_core.page_watch import PageText
+
+        async def fetch(session, url, retries=2, failure=None):
+            return self.AFTER
+
+        self._due()
+        with (
+            patch.object(bot, "fetch_page", fetch),
+            patch.object(bot, "extract_text", lambda html: PageText(html, False)),
+            patch.object(bot, "send_rich", broken),
+        ):
+            await bot._build_request_runner(application, self.tasks).tick()
+        self.assertEqual(self.raw.page(self.task_id).text, self.BEFORE)
+
+    async def test_an_unreadable_page_waits_two_days_then_pauses_with_a_notice(self) -> None:
+        provider = _RequestProvider()
+        application = self._application(provider)
+        for day in range(1, 3):
+            self.raw._conn.execute("DELETE FROM task_runs")
+            await self._run(application, "FAIL:status 503")
+            self.assertEqual(self.raw.page(self.task_id).fails, day)
+            self.assertEqual(self.raw.get(self.task_id).status, "active")
+            self.assertEqual(application.bot.sent, [])
+        self.raw._conn.execute("DELETE FROM task_runs")
+        await self._run(application, "FAIL:timeout")
+        task = self.raw.get(self.task_id)
+        self.assertEqual((task.status, task.pause_reason), ("paused", "error"))
+        self.assertTrue(application.bot.sent[-1][1]["text"].startswith("task_monitor_gone:ru"))
+        self.assertEqual(provider.requests, [])
+
+    async def test_a_page_that_lost_its_text_counts_as_unreadable(self) -> None:
+        provider = _RequestProvider()
+        await self._run(self._application(provider), "Loading…")
+        self.assertEqual(provider.requests, [])
+        self.assertEqual(self.raw.page(self.task_id).fails, 1)
+        self.assertEqual(self.raw.page(self.task_id).text, self.BEFORE)
+
+    async def test_a_watch_without_a_stored_page_takes_this_one_as_its_baseline(self) -> None:
+        self.raw._conn.execute("DELETE FROM task_pages")
+        provider = _RequestProvider()
+        await self._run(self._application(provider), self.AFTER)
+        self.assertEqual(provider.requests, [])
+        self.assertEqual(self.raw.page(self.task_id).text, self.AFTER)
+
+    async def test_a_readable_page_clears_the_failure_count(self) -> None:
+        self.raw.page_failed(self.task_id, now=time.time())
+        await self._run(self._application(_RequestProvider()), self.BEFORE)
+        self.assertEqual(self.raw.page(self.task_id).fails, 0)
+
+    async def test_watches_and_requests_share_the_daily_runs(self) -> None:
+        from brainy_core.tasks import Schedule
+
+        provider = _RequestProvider("NOTHING")
+        application = self._application(provider)
+        other = self.raw.add(
+            self.CHAT_ID,
+            "request",
+            "слово дня",
+            Schedule(repeat="daily", hour=8),
+            "Europe/Berlin",
+            "ru",
+            now=time.time() - 120,
+        )
+        self.raw._conn.execute(
+            "UPDATE tasks SET next_run = ? WHERE id = ?", (time.time() - 2, other.id)
+        )
+        self.raw._conn.execute(
+            "INSERT INTO task_runs (chat_id, kind, at) VALUES (?, 'request', ?)",
+            (self.CHAT_ID, time.time() - 60),
+        )
+        await self._run(application, self.AFTER)
+        # One run was left: the request took it, the watch was skipped.
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(self.reads, [])
+        self.assertTrue(application.bot.sent[-1][1]["text"].startswith("task_skipped_limit:ru"))
+
+
+class PageWatchFlowTests(unittest.IsolatedAsyncioTestCase):
+    """A watch asked for in chat: the page is read through the bot's reader, the card shows,
+    Create stores the task with its first reading, and /tasks counts it with requests."""
+
+    CHAT_ID = 7400
+    # The chat plumbing of the reminder tests, without running those tests again.
+    setUp = ReminderTests.setUp
+    _context = ReminderTests._context
+    _update = ReminderTests._update
+    _ask = ReminderTests._ask
+    _press = ReminderTests._press
+
+    PAGE = "Товар iPhone 16\nЦена: 79 990 ₽\n" + "Описание товара.\n" * 20
+
+    async def _watch_card(self, context) -> str:
+        from brainy_core.page_watch import PageText
+
+        self.reads: list[str] = []
+
+        async def fetch(session, url, retries=2, failure=None):
+            self.reads.append(url)
+            return self.PAGE
+
+        context.application.bot_data["page_client"] = object()
+        with (
+            patch.object(bot, "fetch_page", fetch),
+            patch.object(bot, "extract_text", lambda html: PageText(html, False)),
+        ):
+            await self._ask(context, "следи за ценой https://shop.example.com/iphone-16")
+        (_, kwargs) = context.bot.sent[-1]
+        self.assertTrue(kwargs["text"].startswith("task_card_monitor:ru"))
+        (create, _) = _buttons(kwargs["reply_markup"])
+        return create[1]
+
+    def _provider(self):
+        return _ReminderProvider(
+            '{"kind": "monitor", "text": "цена iPhone 16", '
+            '"url": "https://shop.example.com/iphone-16"}'
+        )
+
+    async def test_a_watch_is_read_then_created_with_its_first_reading(self) -> None:
+        context = self._context(self._provider())
+        create = await self._watch_card(context)
+        self.assertEqual(self.reads, ["https://shop.example.com/iphone-16"])
+        self.assertEqual(self.raw.list(self.CHAT_ID), [])
+
+        query = await self._press(context, create)
+        self.assertTrue(query.edits[0].startswith("task_created_monitor:ru"))
+        (task,) = self.raw.list(self.CHAT_ID)
+        self.assertEqual((task.kind, task.url), ("monitor", "https://shop.example.com/iphone-16"))
+        self.assertEqual(self.raw.page(task.id).text, self.PAGE)
+
+    async def test_without_a_page_session_the_model_hears_watching_is_off(self) -> None:
+        provider = self._provider()
+        context = self._context(provider)
+        await self._ask(context, "следи за ценой https://shop.example.com/iphone-16")
+        self.assertEqual(context.bot.sent, [])
+        tool_results = [m.content for m in provider.requests[-1].messages if m.role == "tool"]
+        self.assertIn("not available", tool_results[0])
+
+    async def test_tasks_counts_watches_with_requests(self) -> None:
+        from brainy_core.tasks import Schedule
+
+        seen: list[dict] = []
+
+        class _Kw(_Translator):
+            def get_string(self, key: str, lang: str, **kwargs: object) -> str:
+                if key == "task_list_title":
+                    seen.append(kwargs)
+                return super().get_string(key, lang, **kwargs)
+
+        for kind, text in (("monitor", "цена"), ("request", "слово дня")):
+            self.raw.add(
+                self.CHAT_ID,
+                kind,
+                text,
+                Schedule(repeat="daily", hour=9),
+                "Europe/Berlin",
+                "ru",
+                now=time.time(),
+                url="https://e.example.com/" if kind == "monitor" else "",
+                page="x" if kind == "monitor" else None,
+            )
+        context = self._context()
+        context.application.bot_data["translator"] = _Kw()
+        await bot.tasks_command(self._update(), context)
+        self.assertEqual((seen[-1]["requests"], seen[-1]["request_limit"]), (2, 2))
+        self.assertIn("👁 цена", context.bot.sent[-1][1]["text"])
+
+
+class PageWatchCardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_card_names_the_site_and_warns_of_a_cut_page(self) -> None:
+        from brainy_core.task_tool import TaskDraft
+        from brainy_core.tasks import Schedule
+
+        context = SimpleNamespace(
+            application=SimpleNamespace(bot_data={"translator": _Translator()}), chat_data={}
+        )
+        draft = TaskDraft(
+            text="цена iPhone 16",
+            schedule=Schedule(repeat="daily", hour=9),
+            tz="Europe/Berlin",
+            kind="monitor",
+            url="https://www.shop.example.com/x?y=1",
+            page="x",
+            page_cut=True,
+        )
+        text = bot._task_card_text(context, "ru", "task_card", draft)
+        self.assertTrue(text.startswith("task_card_monitor:ru"))
+        self.assertIn("🔗 Shop.example.com", text)
+        self.assertIn("task_monitor_note:ru", text)
+        self.assertIn("task_monitor_cut:ru", text)
+
+
 class MemoryChoiceWithRealStringsTests(unittest.IsolatedAsyncioTestCase):
     """Real translations: a label with a placeholder must be filled everywhere."""
 

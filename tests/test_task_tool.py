@@ -15,8 +15,10 @@ from brainy_core.task_tool import (
     RESULT_LIMIT,
     RESULT_SHOWN,
     reminder_agent_tool,
+    task_agent_tool,
     reminder_rule,
 )
+from brainy_core.page_watch import PageText
 from brainy_core.tasks import MAX_TEXT_CHARS
 from brainy_core.tool_agent import AgentArtifacts
 from brainy_core.use_cases import build_fast_chat_request
@@ -217,7 +219,7 @@ class ScheduledRequestToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.drafts, [])
 
     async def test_an_unknown_kind_is_refused(self) -> None:
-        result = await self.call({"kind": "monitor", "text": "x", "in_minutes": 5})
+        result = await self.call({"kind": "alarm", "text": "x", "in_minutes": 5})
         self.assertIn("'kind'", result)
         self.assertEqual(self.drafts, [])
 
@@ -238,7 +240,8 @@ class ScheduledRequestToolTests(unittest.IsolatedAsyncioTestCase):
     def test_the_rule_says_a_request_is_not_carried_out_now(self) -> None:
         rule = reminder_rule("Europe/Berlin", "2026-12-15 14:35, Tuesday")
         self.assertIn("do not carry it out now", rule)
-        self.assertIn("1 scheduled request with web search and 2 without", rule)
+        self.assertIn("1 scheduled request with web search and 2 tasks without it", rule)
+        self.assertIn("kind=monitor", rule)
 
 
 class ScheduledRunPromptTests(unittest.IsolatedAsyncioTestCase):
@@ -300,3 +303,121 @@ class ScheduledRunPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("history", calls[0])
         self.assertIn("scheduled earlier", calls[0]["extra_rules"][0])
         self.assertEqual(calls[0]["extra_tools"] if "extra_tools" in calls[0] else (), ())
+
+
+class PageWatchToolTests(unittest.IsolatedAsyncioTestCase):
+    """kind=monitor: the page is read before the card, an unreadable page is refused."""
+
+    PAGE = "Цена iPhone 16: 79 990 ₽\n" + "Описание товара. " * 30
+
+    def setUp(self) -> None:
+        self.drafts: list = []
+        self.loaded: list[str] = []
+        self.page = PageText(self.PAGE, False)
+        self.reason = ""
+
+    async def load(self, url: str):
+        self.loaded.append(url)
+        return (self.page, "") if self.page is not None else (None, self.reason)
+
+    async def call(self, arguments: dict, *, known_tz: str = "Europe/Berlin", loader=True) -> str:
+        async def propose(draft) -> str:
+            self.drafts.append(draft)
+            return PROPOSE_SHOWN
+
+        tool = task_agent_tool(
+            propose,
+            known_tz=known_tz,
+            clock=lambda: NOW,
+            load_page=self.load if loader else None,
+        )
+        return await tool.handler(arguments, AgentArtifacts(), None)
+
+    def watch(self, **extra) -> dict:
+        return {
+            "kind": "monitor",
+            "text": "цена iPhone 16",
+            "url": "https://shop.example.com/iphone-16",
+            **extra,
+        }
+
+    async def test_a_readable_page_becomes_a_card_with_its_first_reading(self) -> None:
+        result = await self.call(self.watch(repeat="daily", time="10:00"))
+        self.assertEqual(result, RESULT_SHOWN)
+        (draft,) = self.drafts
+        self.assertEqual(draft.kind, "monitor")
+        self.assertEqual(draft.url, "https://shop.example.com/iphone-16")
+        self.assertEqual(draft.page, self.PAGE)
+        self.assertFalse(draft.page_cut)
+        self.assertEqual((draft.schedule.repeat, draft.schedule.hour), ("daily", 10))
+        self.assertEqual(self.loaded, ["https://shop.example.com/iphone-16"])
+
+    async def test_no_time_means_nine_in_the_morning_daily(self) -> None:
+        await self.call(self.watch())
+        (draft,) = self.drafts
+        self.assertEqual(
+            (draft.schedule.repeat, draft.schedule.hour, draft.tz), ("daily", 9, "Europe/Berlin")
+        )
+
+    async def test_no_known_zone_checks_at_nine_utc_and_saves_no_zone(self) -> None:
+        await self.call(self.watch(), known_tz="")
+        (draft,) = self.drafts
+        self.assertEqual((draft.schedule.hour, draft.tz), (9, ""))
+
+    async def test_a_page_is_never_checked_more_than_daily(self) -> None:
+        for extra in (
+            {"repeat": "interval", "interval_hours": 2},
+            {"in_minutes": 30, "repeat": "once"},
+        ):
+            with self.subTest(extra=extra):
+                self.drafts.clear()
+                result = await self.call(self.watch(**extra))
+                self.assertIn("at most once a day", result)
+                self.assertEqual(self.drafts, [])
+
+    async def test_a_missing_or_private_link_is_refused_before_any_read(self) -> None:
+        for url in (
+            "",
+            "shop.example.com",
+            "http://127.0.0.1/admin",
+            "http://localhost:8080/",
+            "ftp://x.example.com/f",
+        ):
+            with self.subTest(url=url):
+                result = await self.call(self.watch(url=url))
+                self.assertIn("'url'", result)
+        self.assertEqual(self.loaded, [])
+        self.assertEqual(self.drafts, [])
+
+    async def test_an_unreadable_page_is_refused_with_the_reason(self) -> None:
+        self.page = None
+        for reason, words in (
+            ("status 403", "refuses automated visitors"),
+            ("status 404", "does not exist"),
+            ("status 500", "(STATUS 500)"),
+            ("timeout", "did not answer"),
+            ("size", "larger than 2 MB"),
+            ("network", "could not be reached"),
+        ):
+            with self.subTest(reason=reason):
+                self.reason = reason
+                result = await self.call(self.watch())
+                self.assertIn(words, result)
+                self.assertIn("No card was shown", result)
+        self.assertEqual(self.drafts, [])
+
+    async def test_a_page_without_text_is_refused(self) -> None:
+        self.page = PageText("Loading…", False)
+        result = await self.call(self.watch())
+        self.assertIn("JavaScript", result)
+        self.assertEqual(self.drafts, [])
+
+    async def test_a_long_page_is_watched_in_part_and_the_draft_says_so(self) -> None:
+        self.page = PageText(self.PAGE, True)
+        await self.call(self.watch())
+        self.assertTrue(self.drafts[0].page_cut)
+
+    async def test_without_a_page_reader_a_watch_is_unavailable(self) -> None:
+        result = await self.call(self.watch(), loader=False)
+        self.assertIn("not available", result)
+        self.assertEqual(self.drafts, [])

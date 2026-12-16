@@ -143,10 +143,17 @@ async def _host_resolves_only_to_public_addresses(url: str) -> bool:
     return bool(addresses) and all(is_global_ip_address(sockaddr[0]) for *_, sockaddr in addresses)
 
 
-async def fetch_page(session, url: str, retries: int = 2):
+async def fetch_page(session, url: str, retries: int = 2, failure: list | None = None):
+    """The page body as text, or ``None``; ``failure`` receives a short reason code."""
+
+    def fail(reason: str):
+        if failure is not None:
+            failure.append(reason)
+        return None
+
     if not is_safe_public_http_url(url) or not await _host_resolves_only_to_public_addresses(url):
         logger.warning("Rejected unsafe fetch URL")
-        return None
+        return fail("unsafe")
 
     headers = {"User-Agent": config.CUSTOM_USER_AGENT}
     aiohttp = _get_aiohttp()
@@ -170,13 +177,13 @@ async def fetch_page(session, url: str, retries: int = 2):
                     redirect_count += 1
                     if not location or redirect_count > MAX_REDIRECTS:
                         logger.warning("Rejected redirect chain host=%s", host)
-                        return None
+                        return fail("redirects")
                     target_url = urljoin(target_url, location)
                     if not is_safe_public_http_url(
                         target_url
                     ) or not await _host_resolves_only_to_public_addresses(target_url):
                         logger.warning("Rejected unsafe redirect host=%s", host)
-                        return None
+                        return fail("unsafe")
                     continue
                 if response.status in {429, 503} and attempt < retries - 1:
                     await asyncio.sleep(2**attempt)
@@ -184,21 +191,23 @@ async def fetch_page(session, url: str, retries: int = 2):
                     continue
                 if response.status != 200:
                     logger.warning("Fetch failed host=%s status=%s", host, response.status)
-                    return None
+                    return fail(f"status {response.status}")
 
                 content_type = response.headers.get("Content-Type", "")
                 media_type = content_type.split(";", 1)[0].strip().lower()
                 if media_type not in ALLOWED_CONTENT_TYPES:
                     logger.warning("Rejected fetch content type host=%s", host)
-                    return None
+                    return fail("type")
 
                 raw_body = await _read_bounded_body(response)
                 encoding = response.charset or "utf-8"
                 return raw_body.decode(encoding, errors="replace")
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             logger.warning("Fetch failed host=%s type=%s", host, type(exc).__name__)
-            return None
-    return None
+            if isinstance(exc, ValueError):
+                return fail("size")
+            return fail("timeout" if isinstance(exc, asyncio.TimeoutError) else "network")
+    return fail("busy")
 
 
 def clean_html(html_content, url):

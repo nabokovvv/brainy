@@ -105,7 +105,7 @@
     "task_button_off": "🔕 Turn off",
     "task_turned_off": "Paused. Turn it back on in /tasks.",
     "task_list_empty": "⏰ Nothing scheduled yet.\nJust ask in the chat:\n• “remind me tomorrow at 9:00 to call the bank”\n• “every morning at 8:00 send me a summary of crypto news”",
-    "task_list_title": "⏰ Reminders: {reminders} of {reminder_limit}\n🗓 Requests: {requests} of {request_limit}\n🌐 With web search: {web} of {web_limit}",
+    "task_list_title": "⏰ Reminders: {reminders} of {reminder_limit}\n🗓👁 Requests and page watches: {requests} of {request_limit}\n🌐 With web search: {web} of {web_limit}",
     "task_list_hint": "⏸ pause · ▶️ resume · 🗑 delete",
     "task_paused_error": "⚠️ A task failed several times in a row and is now paused: {text}\nTurn it back on in /tasks.",
     "task_when_daily": "every day at {time}",
@@ -119,8 +119,13 @@
     "task_created_request": "✅ Scheduled request created\n{text}\n\n🕒 {when}",
     "task_request_note": "Without web search · arrives around this time",
     "task_request_web_note": "🌐 With web search · arrives around this time",
-    "task_limit_request": "You already have {limit} scheduled requests of this kind. Delete one in /tasks first.",
-    "task_skipped_limit": "⏭ Skipped this time: the daily limit for scheduled requests is used up.\n{text}\nIt will run again at its next time."
+    "task_limit_request": "You already have {limit} tasks without web search (requests and page watches together). Delete one in /tasks first.",
+    "task_skipped_limit": "⏭ Skipped this time: the daily limit for scheduled requests is used up.\n{text}\nIt will run again at its next time.",
+    "task_card_monitor": "👁 Page watch\n{text}\n\n🕒 Check: {when}",
+    "task_created_monitor": "✅ Page watch created\n{text}\n\n🕒 Check: {when}",
+    "task_monitor_note": "I'll write only when this changes on the page.",
+    "task_monitor_cut": "⚠️ The page is long: only its first {chars} characters are watched.",
+    "task_monitor_gone": "⚠️ I couldn't open the watched page several days in a row, so the watch is paused: {text}\nTurn it back on in /tasks."
   },
   "es": {
     "welcome_new_user": "👋 ¡Hola! Soy Brainy — un asistente de IA gratuito con búsqueda web.\n\nEnvíame un mensaje — los mensajes de voz también funcionan. Tu configuración está abajo; toca para cambiarla.\n\n/new — empezar un chat nuevo\n/settings — abrir ajustes",
@@ -228,7 +233,7 @@
     "task_button_off": "🔕 Desactivar",
     "task_turned_off": "En pausa. Actívalo de nuevo en /tasks.",
     "task_list_empty": "⏰ Aún no hay nada programado.\nPídelo en el chat:\n• «recuérdame mañana a las 9:00 llamar al banco»\n• «cada mañana a las 8:00 envíame un resumen de noticias cripto»",
-    "task_list_title": "⏰ Recordatorios: {reminders} de {reminder_limit}\n🗓 Solicitudes: {requests} de {request_limit}\n🌐 Con búsqueda web: {web} de {web_limit}",
+    "task_list_title": "⏰ Recordatorios: {reminders} de {reminder_limit}\n🗓👁 Solicitudes y vigilancias: {requests} de {request_limit}\n🌐 Con búsqueda web: {web} de {web_limit}",
     "task_list_hint": "⏸ pausa · ▶️ reanudar · 🗑 borrar",
     "task_paused_error": "⚠️ Una tarea falló varias veces seguidas y está en pausa: {text}\nActívala de nuevo en /tasks.",
     "task_when_daily": "todos los días a las {time}",
@@ -242,8 +247,13 @@
     "task_created_request": "✅ Solicitud programada creada\n{text}\n\n🕒 {when}",
     "task_request_note": "Sin búsqueda web · llega alrededor de esa hora",
     "task_request_web_note": "🌐 Con búsqueda web · llega alrededor de esa hora",
-    "task_limit_request": "Ya tienes {limit} solicitudes programadas de este tipo. Primero elimina una en /tasks.",
-    "task_skipped_limit": "⏭ Omitida esta vez: se agotó el límite diario de solicitudes programadas.\n{text}\nSe ejecutará de nuevo a su próxima hora."
+    "task_limit_request": "Ya tienes {limit} tareas sin búsqueda web (solicitudes y vigilancias juntas). Primero elimina una en /tasks.",
+    "task_skipped_limit": "⏭ Omitida esta vez: se agotó el límite diario de solicitudes programadas.\n{text}\nSe ejecutará de nuevo a su próxima hora.",
+    "task_card_monitor": "👁 Vigilar página\n{text}\n\n🕒 Revisión: {when}",
+    "task_created_monitor": "✅ Vigilancia creada\n{text}\n\n🕒 Revisión: {when}",
+    "task_monitor_note": "Escribiré solo cuando esto cambie en la página.",
+    "task_monitor_cut": "⚠️ La página es larga: solo se vigilan sus primeros {chars} caracteres.",
+    "task_monitor_gone": "⚠️ No pude abrir la página vigilada varios días seguidos, así que la vigilancia está en pausa: {text}\nActívala de nuevo en /tasks."
   },
   "ru": {
     "welcome_new_user": "👋 Привет! Я Brainy — бесплатный ИИ-ассистент с веб-поиском.\n\nПросто напишите сообщение — голосовые тоже работают. Ваши настройки ниже, нажмите, чтобы изменить.\n\n/new — начать новый чат\n/settings — настройки",
@@ -351,7 +361,7 @@
     "task_button_off": "🔕 Отключить",
     "task_turned_off": "Поставлено на паузу. Включить снова: /tasks.",
     "task_list_empty": "⏰ Пока ничего не запланировано.\nПросто попросите в чате:\n• «напомни завтра в 9:00 позвонить в банк»\n• «каждое утро в 8:00 присылай сводку новостей о крипте»",
-    "task_list_title": "⏰ Напоминания: {reminders} из {reminder_limit}\n🗓 Задачи: {requests} из {request_limit}\n🌐 С поиском в интернете: {web} из {web_limit}",
+    "task_list_title": "⏰ Напоминания: {reminders} из {reminder_limit}\n🗓👁 Задачи и слежка за страницами: {requests} из {request_limit}\n🌐 С поиском в интернете: {web} из {web_limit}",
     "task_list_hint": "⏸ пауза · ▶️ включить · 🗑 удалить",
     "task_paused_error": "⚠️ Задача несколько раз подряд не выполнилась и поставлена на паузу: {text}\nВключить снова: /tasks.",
     "task_when_daily": "каждый день в {time}",
@@ -365,8 +375,13 @@
     "task_created_request": "✅ Задача создана\n{text}\n\n🕒 {when}",
     "task_request_note": "Без поиска в интернете · придёт около этого времени",
     "task_request_web_note": "🌐 С поиском в интернете · придёт около этого времени",
-    "task_limit_request": "У вас уже {limit} задач этого типа. Сначала удалите одну в /tasks.",
-    "task_skipped_limit": "⏭ В этот раз пропущено: дневной лимит задач по расписанию исчерпан.\n{text}\nВ следующий раз задача выполнится по расписанию."
+    "task_limit_request": "У вас уже {limit} задачи без поиска (задачи и слежка вместе). Сначала удалите одну в /tasks.",
+    "task_skipped_limit": "⏭ В этот раз пропущено: дневной лимит задач по расписанию исчерпан.\n{text}\nВ следующий раз задача выполнится по расписанию.",
+    "task_card_monitor": "👁 Слежка за страницей\n{text}\n\n🕒 Проверка: {when}",
+    "task_created_monitor": "✅ Слежка создана\n{text}\n\n🕒 Проверка: {when}",
+    "task_monitor_note": "Напишу, только когда это изменится на странице.",
+    "task_monitor_cut": "⚠️ Страница длинная: слежу только за первыми {chars} символами.",
+    "task_monitor_gone": "⚠️ Несколько дней подряд не удалось открыть страницу, слежка поставлена на паузу: {text}\nВключить снова: /tasks."
   },
   "pt": {
     "welcome_new_user": "👋 Olá! Sou o Brainy — um assistente de IA gratuito com pesquisa na web.\n\nÉ só me enviar uma mensagem — voz também funciona. Suas configurações estão abaixo; toque para alterar.\n\n/new — começar um chat novo\n/settings — abrir configurações",
@@ -474,7 +489,7 @@
     "task_button_off": "🔕 Desativar",
     "task_turned_off": "Pausado. Reative em /tasks.",
     "task_list_empty": "⏰ Nada agendado ainda.\nPeça no chat:\n• “me lembre amanhã às 9:00 de ligar para o banco”\n• “toda manhã às 8:00 me envie um resumo de notícias de cripto”",
-    "task_list_title": "⏰ Lembretes: {reminders} de {reminder_limit}\n🗓 Pedidos: {requests} de {request_limit}\n🌐 Com busca na web: {web} de {web_limit}",
+    "task_list_title": "⏰ Lembretes: {reminders} de {reminder_limit}\n🗓👁 Pedidos e monitoramentos: {requests} de {request_limit}\n🌐 Com busca na web: {web} de {web_limit}",
     "task_list_hint": "⏸ pausar · ▶️ retomar · 🗑 apagar",
     "task_paused_error": "⚠️ Uma tarefa falhou várias vezes seguidas e foi pausada: {text}\nReative em /tasks.",
     "task_when_daily": "todos os dias às {time}",
@@ -488,8 +503,13 @@
     "task_created_request": "✅ Pedido agendado criado\n{text}\n\n🕒 {when}",
     "task_request_note": "Sem busca na web · chega por volta desse horário",
     "task_request_web_note": "🌐 Com busca na web · chega por volta desse horário",
-    "task_limit_request": "Você já tem {limit} pedidos agendados desse tipo. Exclua um em /tasks primeiro.",
-    "task_skipped_limit": "⏭ Pulado desta vez: o limite diário de pedidos agendados acabou.\n{text}\nVai rodar de novo no próximo horário."
+    "task_limit_request": "Você já tem {limit} tarefas sem busca na web (pedidos e monitoramentos juntos). Exclua uma em /tasks primeiro.",
+    "task_skipped_limit": "⏭ Pulado desta vez: o limite diário de pedidos agendados acabou.\n{text}\nVai rodar de novo no próximo horário.",
+    "task_card_monitor": "👁 Monitorar página\n{text}\n\n🕒 Verificação: {when}",
+    "task_created_monitor": "✅ Monitoramento criado\n{text}\n\n🕒 Verificação: {when}",
+    "task_monitor_note": "Só vou escrever quando isso mudar na página.",
+    "task_monitor_cut": "⚠️ A página é longa: só os primeiros {chars} caracteres são monitorados.",
+    "task_monitor_gone": "⚠️ Não consegui abrir a página monitorada vários dias seguidos, então o monitoramento foi pausado: {text}\nReative em /tasks."
   },
   "fr": {
     "welcome_new_user": "👋 Salut ! Je suis Brainy — un assistant IA gratuit avec recherche web.\n\nEnvoyez-moi simplement un message — les messages vocaux fonctionnent aussi. Vos réglages sont ci-dessous, touchez pour modifier.\n\n/new — nouveau chat\n/settings — réglages",
@@ -597,7 +617,7 @@
     "task_button_off": "🔕 Désactiver",
     "task_turned_off": "En pause. Réactivez-le dans /tasks.",
     "task_list_empty": "⏰ Rien de programmé pour l’instant.\nDemandez dans le chat :\n• « rappelle-moi demain à 9:00 d’appeler la banque »\n• « chaque matin à 8:00 envoie-moi un résumé de l’actu crypto »",
-    "task_list_title": "⏰ Rappels : {reminders} sur {reminder_limit}\n🗓 Demandes : {requests} sur {request_limit}\n🌐 Avec recherche web : {web} sur {web_limit}",
+    "task_list_title": "⏰ Rappels : {reminders} sur {reminder_limit}\n🗓👁 Demandes et surveillances : {requests} sur {request_limit}\n🌐 Avec recherche web : {web} sur {web_limit}",
     "task_list_hint": "⏸ pause · ▶️ reprendre · 🗑 supprimer",
     "task_paused_error": "⚠️ Une tâche a échoué plusieurs fois de suite et est en pause : {text}\nRéactivez-la dans /tasks.",
     "task_when_daily": "tous les jours à {time}",
@@ -611,8 +631,13 @@
     "task_created_request": "✅ Demande programmée créée\n{text}\n\n🕒 {when}",
     "task_request_note": "Sans recherche web · arrive vers cette heure",
     "task_request_web_note": "🌐 Avec recherche web · arrive vers cette heure",
-    "task_limit_request": "Vous avez déjà {limit} demandes programmées de ce type. Supprimez-en une dans /tasks d’abord.",
-    "task_skipped_limit": "⏭ Ignorée cette fois : la limite quotidienne des demandes programmées est atteinte.\n{text}\nElle s’exécutera de nouveau à la prochaine heure prévue."
+    "task_limit_request": "Vous avez déjà {limit} tâches sans recherche web (demandes et surveillances ensemble). Supprimez-en une dans /tasks d’abord.",
+    "task_skipped_limit": "⏭ Ignorée cette fois : la limite quotidienne des demandes programmées est atteinte.\n{text}\nElle s’exécutera de nouveau à la prochaine heure prévue.",
+    "task_card_monitor": "👁 Surveillance de page\n{text}\n\n🕒 Vérification : {when}",
+    "task_created_monitor": "✅ Surveillance créée\n{text}\n\n🕒 Vérification : {when}",
+    "task_monitor_note": "J’écrirai seulement quand cela changera sur la page.",
+    "task_monitor_cut": "⚠️ La page est longue : seuls ses {chars} premiers caractères sont surveillés.",
+    "task_monitor_gone": "⚠️ Impossible d’ouvrir la page surveillée plusieurs jours de suite, la surveillance est en pause : {text}\nRéactivez-la dans /tasks."
   },
   "de": {
     "welcome_new_user": "👋 Hallo! Ich bin Brainy — ein kostenloser KI-Assistent mit Websuche.\n\nSchick mir einfach eine Nachricht — Sprachnachrichten funktionieren auch. Deine Einstellungen sind unten; tippe zum Ändern.\n\n/new — neuen Chat starten\n/settings — Einstellungen",
@@ -720,7 +745,7 @@
     "task_button_off": "🔕 Ausschalten",
     "task_turned_off": "Pausiert. In /tasks wieder einschalten.",
     "task_list_empty": "⏰ Noch nichts geplant.\nEinfach im Chat fragen:\n• „Erinnere mich morgen um 9:00 an den Anruf bei der Bank“\n• „Schick mir jeden Morgen um 8:00 eine Zusammenfassung der Krypto-News“",
-    "task_list_title": "⏰ Erinnerungen: {reminders} von {reminder_limit}\n🗓 Aufgaben: {requests} von {request_limit}\n🌐 Mit Websuche: {web} von {web_limit}",
+    "task_list_title": "⏰ Erinnerungen: {reminders} von {reminder_limit}\n🗓👁 Aufgaben und Seitenbeobachtungen: {requests} von {request_limit}\n🌐 Mit Websuche: {web} von {web_limit}",
     "task_list_hint": "⏸ Pause · ▶️ fortsetzen · 🗑 löschen",
     "task_paused_error": "⚠️ Eine Aufgabe ist mehrmals hintereinander fehlgeschlagen und pausiert: {text}\nIn /tasks wieder einschalten.",
     "task_when_daily": "jeden Tag um {time}",
@@ -734,8 +759,13 @@
     "task_created_request": "✅ Geplante Aufgabe erstellt\n{text}\n\n🕒 {when}",
     "task_request_note": "Ohne Websuche · kommt etwa um diese Zeit",
     "task_request_web_note": "🌐 Mit Websuche · kommt etwa um diese Zeit",
-    "task_limit_request": "Du hast bereits {limit} geplante Aufgaben dieser Art. Lösche zuerst eine in /tasks.",
-    "task_skipped_limit": "⏭ Diesmal übersprungen: Das Tageslimit für geplante Aufgaben ist aufgebraucht.\n{text}\nSie läuft wieder zur nächsten geplanten Zeit."
+    "task_limit_request": "Du hast bereits {limit} Aufgaben ohne Websuche (Aufgaben und Seitenbeobachtungen zusammen). Lösche zuerst eine in /tasks.",
+    "task_skipped_limit": "⏭ Diesmal übersprungen: Das Tageslimit für geplante Aufgaben ist aufgebraucht.\n{text}\nSie läuft wieder zur nächsten geplanten Zeit.",
+    "task_card_monitor": "👁 Seitenbeobachtung\n{text}\n\n🕒 Prüfung: {when}",
+    "task_created_monitor": "✅ Seitenbeobachtung erstellt\n{text}\n\n🕒 Prüfung: {when}",
+    "task_monitor_note": "Ich melde mich nur, wenn sich das auf der Seite ändert.",
+    "task_monitor_cut": "⚠️ Die Seite ist lang: Nur die ersten {chars} Zeichen werden beobachtet.",
+    "task_monitor_gone": "⚠️ Die beobachtete Seite ließ sich mehrere Tage hintereinander nicht öffnen, die Beobachtung ist pausiert: {text}\nIn /tasks wieder einschalten."
   },
   "tr": {
     "welcome_new_user": "👋 Merhaba! Ben Brainy — web aramalı ücretsiz bir yapay zekâ asistanı.\n\nBana bir mesaj gönder — sesli mesajlar da çalışır. Ayarların aşağıda; değiştirmek için dokun.\n\n/new — yeni sohbet başlat\n/settings — ayarlar",
@@ -843,7 +873,7 @@
     "task_button_off": "🔕 Kapat",
     "task_turned_off": "Duraklatıldı. /tasks içinden yeniden açın.",
     "task_list_empty": "⏰ Henüz planlanmış bir şey yok.\nSohbette isteyin:\n• “yarın 9:00'da bankayı aramamı hatırlat”\n• “her sabah 8:00'de bana kripto haberlerinin özetini gönder”",
-    "task_list_title": "⏰ Hatırlatıcılar: {reminders} / {reminder_limit}\n🗓 Görevler: {requests} / {request_limit}\n🌐 Web aramalı: {web} / {web_limit}",
+    "task_list_title": "⏰ Hatırlatıcılar: {reminders} / {reminder_limit}\n🗓👁 Görevler ve sayfa takipleri: {requests} / {request_limit}\n🌐 Web aramalı: {web} / {web_limit}",
     "task_list_hint": "⏸ duraklat · ▶️ sürdür · 🗑 sil",
     "task_paused_error": "⚠️ Bir görev art arda birkaç kez başarısız oldu ve duraklatıldı: {text}\n/tasks içinden yeniden açın.",
     "task_when_daily": "her gün {time}",
@@ -857,8 +887,13 @@
     "task_created_request": "✅ Zamanlanmış görev oluşturuldu\n{text}\n\n🕒 {when}",
     "task_request_note": "Web araması yok · bu saat civarında gelir",
     "task_request_web_note": "🌐 Web aramalı · bu saat civarında gelir",
-    "task_limit_request": "Bu türden zaten {limit} zamanlanmış göreviniz var. Önce /tasks içinden birini silin.",
-    "task_skipped_limit": "⏭ Bu sefer atlandı: zamanlanmış görevlerin günlük sınırı doldu.\n{text}\nBir sonraki zamanında yeniden çalışacak."
+    "task_limit_request": "Web araması olmayan {limit} göreviniz zaten var (görevler ve sayfa takipleri birlikte). Önce /tasks içinden birini silin.",
+    "task_skipped_limit": "⏭ Bu sefer atlandı: zamanlanmış görevlerin günlük sınırı doldu.\n{text}\nBir sonraki zamanında yeniden çalışacak.",
+    "task_card_monitor": "👁 Sayfa takibi\n{text}\n\n🕒 Kontrol: {when}",
+    "task_created_monitor": "✅ Sayfa takibi oluşturuldu\n{text}\n\n🕒 Kontrol: {when}",
+    "task_monitor_note": "Yalnızca sayfada bu değiştiğinde yazacağım.",
+    "task_monitor_cut": "⚠️ Sayfa uzun: yalnızca ilk {chars} karakter takip ediliyor.",
+    "task_monitor_gone": "⚠️ Takip edilen sayfa birkaç gün üst üste açılamadı, takip duraklatıldı: {text}\n/tasks içinden yeniden açın."
   },
   "id": {
     "welcome_new_user": "👋 Halo! Saya Brainy — asisten AI gratis dengan pencarian web.\n\nCukup kirim pesan — pesan suara juga bisa. Pengaturan Anda ada di bawah; ketuk untuk mengubah.\n\n/new — mulai chat baru\n/settings — pengaturan",
@@ -966,7 +1001,7 @@
     "task_button_off": "🔕 Matikan",
     "task_turned_off": "Dijeda. Aktifkan lagi di /tasks.",
     "task_list_empty": "⏰ Belum ada yang dijadwalkan.\nMinta saja di chat:\n• “ingatkan saya besok jam 9:00 untuk menelepon bank”\n• “setiap pagi jam 8:00 kirimi saya ringkasan berita kripto”",
-    "task_list_title": "⏰ Pengingat: {reminders} dari {reminder_limit}\n🗓 Tugas: {requests} dari {request_limit}\n🌐 Dengan pencarian web: {web} dari {web_limit}",
+    "task_list_title": "⏰ Pengingat: {reminders} dari {reminder_limit}\n🗓👁 Tugas dan pemantauan halaman: {requests} dari {request_limit}\n🌐 Dengan pencarian web: {web} dari {web_limit}",
     "task_list_hint": "⏸ jeda · ▶️ lanjut · 🗑 hapus",
     "task_paused_error": "⚠️ Sebuah tugas gagal beberapa kali berturut-turut dan kini dijeda: {text}\nAktifkan lagi di /tasks.",
     "task_when_daily": "setiap hari pukul {time}",
@@ -980,7 +1015,12 @@
     "task_created_request": "✅ Tugas terjadwal dibuat\n{text}\n\n🕒 {when}",
     "task_request_note": "Tanpa pencarian web · tiba sekitar waktu ini",
     "task_request_web_note": "🌐 Dengan pencarian web · tiba sekitar waktu ini",
-    "task_limit_request": "Anda sudah punya {limit} tugas terjadwal jenis ini. Hapus satu di /tasks dulu.",
-    "task_skipped_limit": "⏭ Dilewati kali ini: batas harian tugas terjadwal sudah habis.\n{text}\nAkan berjalan lagi pada jadwal berikutnya."
+    "task_limit_request": "Anda sudah punya {limit} tugas tanpa pencarian web (tugas dan pemantauan halaman digabung). Hapus satu di /tasks dulu.",
+    "task_skipped_limit": "⏭ Dilewati kali ini: batas harian tugas terjadwal sudah habis.\n{text}\nAkan berjalan lagi pada jadwal berikutnya.",
+    "task_card_monitor": "👁 Pantau halaman\n{text}\n\n🕒 Pengecekan: {when}",
+    "task_created_monitor": "✅ Pemantauan dibuat\n{text}\n\n🕒 Pengecekan: {when}",
+    "task_monitor_note": "Saya hanya akan menulis saat ini berubah di halaman.",
+    "task_monitor_cut": "⚠️ Halamannya panjang: hanya {chars} karakter pertama yang dipantau.",
+    "task_monitor_gone": "⚠️ Halaman yang dipantau tidak bisa dibuka beberapa hari berturut-turut, jadi pemantauan dijeda: {text}\nAktifkan lagi di /tasks."
   }
 }

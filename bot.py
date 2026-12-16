@@ -6,6 +6,7 @@ import io
 import itertools
 import logging
 import random
+import contextlib
 import re
 import tempfile
 import time
@@ -118,7 +119,16 @@ from brainy_core.scheduling import StablePriorityQueue
 from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
 from brainy_core.voice import RumbleTranscriber, WhisperCppTranscriber, WhisperTranscriber
 from localization import Translator
-from page_processor import PageFetcher, public_only_connector
+from page_processor import PageFetcher, fetch_page, public_only_connector
+from brainy_core.page_watch import (
+    MAX_PAGE_CHARS,
+    MIN_PAGE_CHARS,
+    PageText,
+    build_monitor_request,
+    changed_lines,
+    extract_text,
+    is_nothing,
+)
 from telegram_renderer import sanitize_untrusted_markdown
 from storage import AsyncUserSettingsRepo, DEFAULT_MEMORY_BUDGET, SQLiteUserSettingsRepo
 from brainy_core.access import (
@@ -133,6 +143,7 @@ from brainy_core.access import (
     normalize_code,
 )
 from brainy_core.task_run import (
+    SCHEDULED_DEADLINE_SECONDS,
     SCHEDULED_MAX_PAGE_READS,
     SCHEDULED_MAX_SEARCHES,
     run_plain,
@@ -146,6 +157,7 @@ from brainy_core.task_tool import (
     task_rule,
 )
 from brainy_core.tasks import (
+    KIND_MONITOR,
     KIND_REMINDER,
     KIND_REQUEST,
     KIND_REQUEST_WEB,
@@ -157,6 +169,7 @@ from brainy_core.tasks import (
     AsyncTaskStore,
     Task,
     TaskBlocked,
+    TaskGaveUp,
     TaskRunner,
     TaskStore,
 )
@@ -1009,6 +1022,7 @@ _TASK_CARD_KEYS = {
     KIND_REMINDER: ("task_card", "task_created"),
     KIND_REQUEST: ("task_card_request", "task_created_request"),
     KIND_REQUEST_WEB: ("task_card_request", "task_created_request"),
+    KIND_MONITOR: ("task_card_monitor", "task_created_monitor"),
 }
 
 
@@ -1023,7 +1037,11 @@ def _task_card_text(
         text=draft.text,
         when=describe_task(draft.schedule, draft.tz, phrase, now=now),
     )
-    if draft.kind in KINDS_GENERATED:
+    if draft.kind == KIND_MONITOR:
+        text += "\n🔗 " + _display_host(draft.url) + "\n" + phrase("task_monitor_note")
+        if draft.page_cut:
+            text += "\n" + phrase("task_monitor_cut", chars=f"{MAX_PAGE_CHARS:,}".replace(",", " "))
+    elif draft.kind in KINDS_GENERATED:
         # Which allowance it uses, and that it arrives "around" its time: runs
         # due together go out one after another.
         text += "\n" + phrase(
@@ -1090,8 +1108,9 @@ async def _reminder_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, lan
         return PROPOSE_SHOWN
 
     local = datetime.fromtimestamp(time.time(), ZoneInfo(known_tz or "UTC"))
+    load_page = _page_reader(context.application)
     return (
-        task_agent_tool(propose, known_tz=known_tz),
+        task_agent_tool(propose, known_tz=known_tz, load_page=load_page),
         task_rule(known_tz, f"{local:%Y-%m-%d %H:%M, %A}"),
     )
 
@@ -1108,6 +1127,8 @@ async def _tasks_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: st
     else:
         now = time.time()
         held = {kind: sum(task.kind == kind for task in tasks) for kind in TASK_LIMITS}
+        # Requests without the web and page watches share one allowance.
+        held[KIND_REQUEST] += held[KIND_MONITOR]
         lines = [
             translator.get_string(
                 "task_list_title",
@@ -1148,7 +1169,12 @@ async def _tasks_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, lang: st
     return text, InlineKeyboardMarkup(rows)
 
 
-_TASK_KIND_MARK = {KIND_REMINDER: "⏰ ", KIND_REQUEST: "🗓 ", KIND_REQUEST_WEB: "🌐 "}
+_TASK_KIND_MARK = {
+    KIND_REMINDER: "⏰ ",
+    KIND_REQUEST: "🗓 ",
+    KIND_REQUEST_WEB: "🌐 ",
+    KIND_MONITOR: "👁 ",
+}
 
 
 async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1217,7 +1243,16 @@ async def _handle_task_callback(
             return
         now = time.time()
         task = await store.call(
-            "add", chat_id, draft.kind, draft.text, draft.schedule, draft.tz, lang, now=now
+            "add",
+            chat_id,
+            draft.kind,
+            draft.text,
+            draft.schedule,
+            draft.tz,
+            lang,
+            now=now,
+            url=draft.url,
+            page=draft.page if draft.kind == KIND_MONITOR else None,
         )
         if task is None:
             late = draft.schedule.repeat == REPEAT_ONCE and draft.schedule.at <= now
@@ -1373,6 +1408,35 @@ class TaskRunFailed(RuntimeError):
     """A scheduled request produced nothing worth sending; the runner retries it."""
 
 
+# A watched page that could not be read this many daily checks in a row is
+# reported to the user and the watch is paused.
+_MONITOR_GIVE_UP_FAILS = 3
+
+
+def _page_reader(application):
+    """``url -> (PageText | None, reason)`` over the bot's public-only page session.
+
+    One page at a time for the whole bot: a 2 MB body plus its text is the most
+    a page read ever holds in memory.
+    """
+
+    session = application.bot_data.get("page_client")
+    if session is None:
+        return None
+    gate = application.bot_data.setdefault("page_read_gate", asyncio.Semaphore(1))
+
+    async def load(url: str) -> tuple[PageText | None, str]:
+        failure: list[str] = []
+        async with gate:
+            html = await fetch_page(session, url, failure=failure)
+            if html is None:
+                return None, (failure[0] if failure else "network")
+            page = await asyncio.to_thread(extract_text, html)
+        return page, ""
+
+    return load
+
+
 class _ChatTarget:
     """What ``send_rich`` replies to when no message started the turn: the chat itself."""
 
@@ -1403,7 +1467,7 @@ async def _task_persona(application, chat_id: int) -> str:
 
 
 def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
-    """The runner for scheduled requests: one model call (and up to two searches) each.
+    """The runner for scheduled requests and page watches: one model call at most each.
 
     It runs apart from the reminder runner, so a generation that takes a minute
     never holds a reminder back, and it runs one request at a time: one model
@@ -1411,6 +1475,85 @@ def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
     """
 
     translator = application.bot_data["translator"]
+
+    async def deliver(task: Task, message: str, link_preview=None) -> None:
+        target = SimpleNamespace(effective_message=_ChatTarget(application.bot, task.chat_id))
+        try:
+            await send_rich(
+                target,
+                message,
+                reply_markup=_task_off_keyboard(translator, task),
+                link_preview_options=link_preview or LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as exc:
+            if _is_forbidden(exc):
+                raise TaskBlocked from exc
+            raise
+
+    async def watch(task: Task, provider, gate, persona: str, now_text: str) -> None:
+        """One daily check of a page; the model is asked only when its text changed."""
+
+        load = _page_reader(application)
+        if load is None:
+            raise TaskRunFailed("no page client")
+        now = time.time()
+        page, reason = await load(task.url)
+        if page is None or len(page.text) < MIN_PAGE_CHARS:
+            fails = await store.call("page_failed", task.id, now=now)
+            logger.info(
+                "Watched page unreadable id=%s reason=%s fails=%s",
+                task.id,
+                reason or "empty",
+                fails,
+            )
+            if fails >= _MONITOR_GIVE_UP_FAILS:
+                await _task_notice(application, "task_monitor_gone")(task)
+                raise TaskGaveUp
+            return
+        before = await store.call("page", task.id)
+        change = changed_lines(before.text if before else page.text, page.text)
+        if not change.any:
+            # Same text (or only moved and blank lines): no model call, no message.
+            await store.call("save_page", task.id, page.text, now=now)
+            logger.info("Watched page unchanged id=%s", task.id)
+            return
+        request = build_monitor_request(
+            task.text, task.url, change, task.lang, persona=persona, now_text=now_text
+        )
+        started = time.perf_counter()
+        async with asyncio.timeout(SCHEDULED_DEADLINE_SECONDS):
+            async with gate if gate is not None else contextlib.nullcontext():
+                result = await provider.chat(request)
+        answer = re.sub(r"<think>.*?</think>", "", result.text or "", flags=re.S | re.I).strip()
+        if not answer:
+            # The page is not saved: the retry compares against the same baseline.
+            raise TaskRunFailed("empty")
+        logger.info(
+            "Watched page changed id=%s lines=%s matters=%s model=%s latency_ms=%.0f",
+            task.id,
+            len(change.removed) + len(change.added),
+            not is_nothing(answer),
+            result.model.name,
+            (time.perf_counter() - started) * 1000,
+        )
+        if is_nothing(answer):
+            await store.call("save_page", task.id, page.text, now=now)
+            return
+        # Written from page content: no link the model wrote survives.
+        body = sanitize_untrusted_markdown(answer, neutralize_plain_urls=True)
+        shown_text = task.text if len(task.text) <= 120 else task.text[:119] + "…"
+        message = (
+            f"👁 {shown_text}\n\n{_close_dangling_code_fence(body)}\n\n"
+            f"🔗 [{_display_host(task.url)}]({task.url})"
+        )
+        await deliver(task, message)
+        # Saved only once the user has it: a failed send is retried on this change.
+        await store.call("save_page", task.id, page.text, now=now)
+        add_turn(
+            task.chat_id,
+            ChatMessage(role="user", content=f"[watched page changed] {task.text} {task.url}"),
+            ChatMessage(role="assistant", content=body),
+        )
 
     async def send(task: Task) -> None:
         provider = application.bot_data.get("inference_provider")
@@ -1420,6 +1563,9 @@ def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
         local = datetime.fromtimestamp(time.time(), ZoneInfo(task.tz or "UTC"))
         now_text = f"{local:%Y-%m-%d %H:%M, %A}" + ("" if task.tz else " UTC")
         persona = await _task_persona(application, task.chat_id)
+        if task.kind == KIND_MONITOR:
+            await watch(task, provider, gate, persona, now_text)
+            return
         web_agent = application.bot_data.get("task_web_agent")
         started = time.perf_counter()
         if task.kind == KIND_REQUEST_WEB and web_agent is not None:
@@ -1453,18 +1599,7 @@ def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
                 f"{index}. [{_display_host(source.url)}]({source.url})"
                 for index, source in enumerate(sources, start=1)
             )
-        target = SimpleNamespace(effective_message=_ChatTarget(application.bot, task.chat_id))
-        try:
-            await send_rich(
-                target,
-                message,
-                reply_markup=_task_off_keyboard(translator, task),
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-        except Exception as exc:
-            if _is_forbidden(exc):
-                raise TaskBlocked from exc
-            raise
+        await deliver(task, message)
         # So "tell me more about the second item" has something to refer to.
         add_turn(
             task.chat_id,
@@ -3723,6 +3858,8 @@ async def main_async() -> None:
     application.bot_data["local_inference_provider"] = ollama_provider
     application.bot_data["document_semaphore"] = asyncio.Semaphore(1)
     application.bot_data["search_provider"] = search_provider
+    # Page watches read through the same public-only session as Web ON.
+    application.bot_data["page_client"] = page_client
     application.bot_data["search_gateway"] = (
         SearchGateway(search_provider, page_loader=page_fetcher.load if page_fetcher else None)
         if search_provider is not None

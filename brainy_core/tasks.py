@@ -2,8 +2,8 @@
 
 Kinds: the reminder (the user's own text sent back at a time, no model call)
 and the scheduled request (the bot carries out a request at a time and sends
-the result; with or without web search). Page monitoring will be another kind
-in the same table.
+the result; with or without web search), and the page watch (the bot reads a
+web page once a day and asks the model only when its text changed).
 
 The task text is user content kept on disk by the owner's explicit decision: it
 lives until the task is deleted and is never logged. Nothing here imports
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import hashlib
 import json
 import logging
 import math
@@ -38,14 +39,29 @@ KIND_REMINDER = "reminder"
 # twice a run), the other answers from the model alone.
 KIND_REQUEST_WEB = "request_web"
 KIND_REQUEST = "request"
-KINDS_GENERATED = (KIND_REQUEST_WEB, KIND_REQUEST)
-# Tasks of one kind a chat may hold, paused ones included.
-LIMITS: Mapping[str, int] = {KIND_REMINDER: 10, KIND_REQUEST_WEB: 1, KIND_REQUEST: 2}
+# A web page checked on a schedule; the model is asked only when its text changed.
+KIND_MONITOR = "monitor"
+KINDS_GENERATED = (KIND_REQUEST_WEB, KIND_REQUEST, KIND_MONITOR)
+# Kinds that share one allowance: requests without the web and page watches
+# are the "two without search" of the owner's plan.
+LIMIT_GROUPS: Mapping[str, tuple[str, ...]] = {
+    KIND_REMINDER: (KIND_REMINDER,),
+    KIND_REQUEST_WEB: (KIND_REQUEST_WEB,),
+    KIND_REQUEST: (KIND_REQUEST, KIND_MONITOR),
+    KIND_MONITOR: (KIND_REQUEST, KIND_MONITOR),
+}
+# Tasks of one group a chat may hold, paused ones included.
+LIMITS: Mapping[str, int] = {
+    KIND_REMINDER: 10,
+    KIND_REQUEST_WEB: 1,
+    KIND_REQUEST: 2,
+    KIND_MONITOR: 2,
+}
 # Runs of one kind a chat may start within RUN_WINDOW_SECONDS, whatever its
 # tasks are: deleting a task and setting it again must not buy another model
 # call or search. The window is a little under a day, so a daily task that runs
 # late one day, or an hour early across a DST change, still runs the next.
-DAILY_RUNS: Mapping[str, int] = {KIND_REQUEST_WEB: 1, KIND_REQUEST: 2}
+DAILY_RUNS: Mapping[str, int] = {KIND_REQUEST_WEB: 1, KIND_REQUEST: 2, KIND_MONITOR: 2}
 RUN_WINDOW_SECONDS = 20 * 3600.0
 
 REPEAT_ONCE = "once"
@@ -94,6 +110,13 @@ class TaskBlocked(Exception):
     """The chat cannot be written to any more (the user blocked the bot)."""
 
 
+class TaskGaveUp(Exception):
+    """The task cannot go on (a watched page has been gone for days): pause it now.
+
+    The sender raises it after telling the chat why; the runner only pauses.
+    """
+
+
 def valid_timezone(name: object) -> str | None:
     """The IANA zone name if it exists on this machine, else ``None``."""
 
@@ -138,6 +161,15 @@ class Schedule:
 
 def _zone(tz: str) -> ZoneInfo:
     return ZoneInfo(tz or "UTC")
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _drop_orphan_pages(conn: sqlite3.Connection) -> None:
+    # A page is kept exactly as long as its task.
+    conn.execute("DELETE FROM task_pages WHERE task_id NOT IN (SELECT id FROM tasks)")
 
 
 def next_run(
@@ -315,6 +347,16 @@ class Task:
     status: str
     pause_reason: str
     fails: int
+    # The watched page of a monitor; empty for other kinds.
+    url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PageSnapshot:
+    text: str
+    hash: str
+    # Checks in a row that could not read the page.
+    fails: int
 
 
 _SCHEMA = """
@@ -341,6 +383,13 @@ CREATE TABLE IF NOT EXISTS task_prefs (
     tz TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_pages (
+    task_id INTEGER PRIMARY KEY,
+    text TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    fails INTEGER NOT NULL DEFAULT 0,
+    checked_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS task_runs (
     chat_id INTEGER NOT NULL,
     kind TEXT NOT NULL,
@@ -348,7 +397,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
 );
 CREATE INDEX IF NOT EXISTS task_runs_chat ON task_runs (chat_id, kind, at);
 """
-_COLUMNS = "id, chat_id, kind, text, schedule, tz, lang, next_run, status, pause_reason, fails"
+_COLUMNS = "id, chat_id, kind, text, schedule, tz, lang, next_run, status, pause_reason, fails, url"
 
 
 def _task(row: tuple) -> Task:
@@ -364,6 +413,7 @@ def _task(row: tuple) -> Task:
         status=row[8],
         pause_reason=row[9],
         fails=row[10],
+        url=row[11] or "",
     )
 
 
@@ -376,6 +426,10 @@ class TaskStore:
         )
         self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.executescript(_SCHEMA)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(tasks)")}
+        if "url" not in columns:
+            # A file from release 1 or 2.
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN url TEXT NOT NULL DEFAULT ''")
 
     def _write(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
         self._conn.execute("BEGIN IMMEDIATE")
@@ -403,35 +457,95 @@ class TaskStore:
         lang: str,
         *,
         now: float,
+        url: str = "",
+        page: str | None = None,
     ) -> Task | None:
-        """Store the task; ``None`` when the chat is at its limit or nothing is due."""
+        """Store the task; ``None`` when the chat is at its limit or nothing is due.
+
+        ``page`` is a monitor's first reading of its page, the baseline the
+        first check compares with; it is stored in the same transaction.
+        """
 
         first = next_run(schedule, tz, now)
         if first is None:
             return None
 
         def insert(conn: sqlite3.Connection) -> int | None:
-            held = conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE chat_id = ? AND kind = ? AND status != ?",
-                (chat_id, kind, STATUS_DONE),
-            ).fetchone()[0]
-            if held >= LIMITS[kind]:
+            if self._held(conn, chat_id, kind) >= LIMITS[kind]:
                 return None
             cursor = conn.execute(
                 "INSERT INTO tasks (chat_id, kind, text, schedule, tz, lang, next_run, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (chat_id, kind, text[:MAX_TEXT_CHARS], schedule.to_json(), tz, lang, first, now),
+                "created_at, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    chat_id,
+                    kind,
+                    text[:MAX_TEXT_CHARS],
+                    schedule.to_json(),
+                    tz,
+                    lang,
+                    first,
+                    now,
+                    url,
+                ),
             )
+            if page is not None:
+                conn.execute(
+                    "INSERT INTO task_pages (task_id, text, hash, fails, checked_at) "
+                    "VALUES (?, ?, ?, 0, ?)",
+                    (cursor.lastrowid, page, _hash(page), now),
+                )
             return cursor.lastrowid
 
         task_id = self._write(insert)
         return self.get(task_id) if task_id is not None else None
 
-    def count(self, chat_id: int, kind: str) -> int:
-        return self._conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE chat_id = ? AND kind = ? AND status != ?",
-            (chat_id, kind, STATUS_DONE),
+    @staticmethod
+    def _held(conn: sqlite3.Connection, chat_id: int, kind: str) -> int:
+        group = LIMIT_GROUPS[kind]
+        return conn.execute(
+            f"SELECT COUNT(*) FROM tasks WHERE chat_id = ? AND status != ? "
+            f"AND kind IN ({', '.join('?' * len(group))})",
+            (chat_id, STATUS_DONE, *group),
         ).fetchone()[0]
+
+    def count(self, chat_id: int, kind: str) -> int:
+        """Tasks the chat holds against ``kind``'s limit (its whole group)."""
+
+        return self._held(self._conn, chat_id, kind)
+
+    def page(self, task_id: int) -> PageSnapshot | None:
+        row = self._conn.execute(
+            "SELECT text, hash, fails FROM task_pages WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        return PageSnapshot(row[0], row[1], int(row[2])) if row else None
+
+    def save_page(self, task_id: int, text: str, *, now: float) -> None:
+        """The page as read now becomes the baseline; the read failures are reset."""
+
+        self._write(
+            lambda conn: conn.execute(
+                "INSERT INTO task_pages (task_id, text, hash, fails, checked_at) "
+                "VALUES (?, ?, ?, 0, ?) ON CONFLICT(task_id) DO UPDATE SET "
+                "text = excluded.text, hash = excluded.hash, fails = 0, "
+                "checked_at = excluded.checked_at",
+                (task_id, text, _hash(text), now),
+            )
+        )
+
+    def page_failed(self, task_id: int, *, now: float) -> int:
+        """Count one check that could not read the page; returns the count in a row."""
+
+        def run(conn: sqlite3.Connection) -> int:
+            conn.execute(
+                "UPDATE task_pages SET fails = fails + 1, checked_at = ? WHERE task_id = ?",
+                (now, task_id),
+            )
+            row = conn.execute(
+                "SELECT fails FROM task_pages WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+        return self._write(run)
 
     def list(self, chat_id: int) -> list[Task]:
         rows = self._conn.execute(
@@ -441,14 +555,17 @@ class TaskStore:
         return [_task(row) for row in rows]
 
     def delete(self, chat_id: int, task_id: int) -> bool:
-        return self._write(
-            lambda conn: (
+        def run(conn: sqlite3.Connection) -> bool:
+            gone = (
                 conn.execute(
                     "DELETE FROM tasks WHERE id = ? AND chat_id = ?", (task_id, chat_id)
                 ).rowcount
                 > 0
             )
-        )
+            _drop_orphan_pages(conn)
+            return gone
+
+        return self._write(run)
 
     def pause(self, chat_id: int, task_id: int, reason: str, *, now: float) -> bool:
         return self._write(
@@ -484,6 +601,8 @@ class TaskStore:
             "next_run = ? WHERE id = ?",
             (STATUS_ACTIVE, upcoming, task.id),
         )
+        # A watch turned back on gets its full patience with the page again.
+        conn.execute("UPDATE task_pages SET fails = 0 WHERE task_id = ?", (task.id,))
         return True
 
     def resume(self, chat_id: int, task_id: int, *, now: float) -> bool:
@@ -527,6 +646,7 @@ class TaskStore:
                 (STATUS_PAUSED, PAUSE_ACCESS, now - ACCESS_PAUSE_KEEP_SECONDS),
             ).rowcount
             conn.execute("DELETE FROM task_runs WHERE at < ?", (now - RUN_WINDOW_SECONDS,))
+            _drop_orphan_pages(conn)
             return done + stale
 
         return self._write(run)
@@ -549,10 +669,13 @@ class TaskStore:
     def start_run(self, chat_id: int, kind: str, *, now: float) -> bool:
         """Count one run of ``kind`` for the chat; ``False`` when the window is full."""
 
+        group = LIMIT_GROUPS[kind]
+
         def run(conn: sqlite3.Connection) -> bool:
             used = conn.execute(
-                "SELECT COUNT(*) FROM task_runs WHERE chat_id = ? AND kind = ? AND at > ?",
-                (chat_id, kind, now - RUN_WINDOW_SECONDS),
+                "SELECT COUNT(*) FROM task_runs WHERE chat_id = ? AND at > ? "
+                f"AND kind IN ({', '.join('?' * len(group))})",
+                (chat_id, now - RUN_WINDOW_SECONDS, *group),
             ).fetchone()[0]
             if used >= DAILY_RUNS[kind]:
                 return False
@@ -762,6 +885,11 @@ class TaskRunner:
             await self._store.call("pause_chat", task.chat_id, PAUSE_BLOCKED, now=now)
             logger.info("Tasks paused, chat blocked the bot chat=%s", task.chat_id)
             return 0
+        except TaskGaveUp:
+            # The sender has told the chat why; only the pause is left to do.
+            await self._store.call("pause", task.chat_id, task.id, PAUSE_ERROR, now=now)
+            logger.info("Task paused, gave up id=%s kind=%s", task.id, task.kind)
+            return 0
         except Exception as exc:
             fails = await self._store.call("retry", task.id, at=now + RETRY_SECONDS, now=now)
             logger.warning(
@@ -793,10 +921,12 @@ __all__ = [
     "DAILY_RUNS",
     "RUN_WINDOW_SECONDS",
     "KINDS_GENERATED",
+    "KIND_MONITOR",
     "KIND_REMINDER",
     "KIND_REQUEST",
     "KIND_REQUEST_WEB",
     "LIMITS",
+    "LIMIT_GROUPS",
     "MAX_TEXT_CHARS",
     "PAUSE_ACCESS",
     "PAUSE_BLOCKED",
@@ -810,10 +940,12 @@ __all__ = [
     "STATUS_ACTIVE",
     "STATUS_PAUSED",
     "AsyncTaskStore",
+    "PageSnapshot",
     "Schedule",
     "ScheduleError",
     "Task",
     "TaskBlocked",
+    "TaskGaveUp",
     "TaskRunner",
     "TaskStore",
     "describe",

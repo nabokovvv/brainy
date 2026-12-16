@@ -11,7 +11,10 @@ from zoneinfo import ZoneInfo
 
 from brainy_core.tasks import (
     ACCESS_PAUSE_KEEP_SECONDS,
+    KIND_MONITOR,
     KIND_REMINDER,
+    KIND_REQUEST,
+    KIND_REQUEST_WEB,
     LIMITS,
     MAX_FAILS,
     MAX_LATE_SECONDS,
@@ -27,6 +30,7 @@ from brainy_core.tasks import (
     Schedule,
     ScheduleError,
     TaskBlocked,
+    TaskGaveUp,
     TaskRunner,
     TaskStore,
     describe,
@@ -433,7 +437,7 @@ class TaskStoreTests(_StoreCase):
             }
         finally:
             conn.close()
-        self.assertEqual(tables, {"tasks", "task_prefs", "task_runs"})
+        self.assertEqual(tables, {"tasks", "task_prefs", "task_runs", "task_pages"})
         # The run log holds no text: chat, kind and a time.
         conn = sqlite3.connect(self.path)
         try:
@@ -849,3 +853,167 @@ class ScheduledRequestRunTests(unittest.IsolatedAsyncioTestCase):
         )
         await runner.tick()
         self.assertEqual(self.raw.get(task.id).pause_reason, "blocked")
+
+
+class PageWatchStoreTests(_StoreCase):
+    """Monitors: one shared allowance with requests, the page kept exactly as long as its task."""
+
+    def watch(self, chat_id: int = 1, page: str | None = "Цена: 100", *, now: float = NOW):
+        return self.store.add(
+            chat_id,
+            KIND_MONITOR,
+            "цена",
+            Schedule(repeat="daily", hour=9, minute=0),
+            BERLIN,
+            "ru",
+            now=now,
+            url="https://shop.example.com/x",
+            page=page,
+        )
+
+    def request(self, chat_id: int = 1):
+        return self.store.add(
+            chat_id,
+            KIND_REQUEST,
+            "слово дня",
+            Schedule(repeat="daily", hour=8, minute=0),
+            BERLIN,
+            "ru",
+            now=NOW,
+        )
+
+    def test_the_first_reading_is_stored_with_the_task(self) -> None:
+        task = self.watch()
+        self.assertEqual(task.url, "https://shop.example.com/x")
+        self.assertEqual(self.store.get(task.id).url, "https://shop.example.com/x")
+        page = self.store.page(task.id)
+        self.assertEqual((page.text, page.fails), ("Цена: 100", 0))
+        self.assertEqual(len(page.hash), 64)
+
+    def test_monitors_and_requests_share_two_places(self) -> None:
+        self.assertIsNotNone(self.request())
+        self.assertIsNotNone(self.watch())
+        self.assertIsNone(self.watch())
+        self.assertIsNone(self.request())
+        self.assertEqual(self.store.count(1, KIND_MONITOR), 2)
+        self.assertEqual(self.store.count(1, KIND_REQUEST), 2)
+        # Other chats and other groups are untouched.
+        self.assertIsNotNone(self.watch(chat_id=2))
+        self.assertIsNotNone(
+            self.store.add(
+                1,
+                KIND_REQUEST_WEB,
+                "новости",
+                Schedule(repeat="daily", hour=8, minute=0),
+                BERLIN,
+                "ru",
+                now=NOW,
+            )
+        )
+
+    def test_a_refused_watch_leaves_no_page(self) -> None:
+        self.request()
+        self.watch()
+        self.assertIsNone(self.watch(page="другая"))
+        conn = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_pages").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_monitors_and_requests_share_the_daily_runs(self) -> None:
+        self.assertTrue(self.store.start_run(1, KIND_REQUEST, now=NOW))
+        self.assertTrue(self.store.start_run(1, KIND_MONITOR, now=NOW + 1))
+        self.assertFalse(self.store.start_run(1, KIND_MONITOR, now=NOW + 2))
+        self.assertFalse(self.store.start_run(1, KIND_REQUEST, now=NOW + 3))
+        self.assertTrue(self.store.start_run(1, KIND_REQUEST_WEB, now=NOW + 4))
+
+    def test_save_page_replaces_the_baseline_and_resets_failures(self) -> None:
+        task = self.watch()
+        self.assertEqual(self.store.page_failed(task.id, now=NOW), 1)
+        self.assertEqual(self.store.page_failed(task.id, now=NOW), 2)
+        self.store.save_page(task.id, "Цена: 90", now=NOW)
+        page = self.store.page(task.id)
+        self.assertEqual((page.text, page.fails), ("Цена: 90", 0))
+
+    def test_turning_a_watch_back_on_resets_its_failures(self) -> None:
+        task = self.watch()
+        for _ in range(3):
+            self.store.page_failed(task.id, now=NOW)
+        self.store.pause(1, task.id, PAUSE_ERROR, now=NOW)
+        self.assertTrue(self.store.resume(1, task.id, now=NOW + 60))
+        self.assertEqual(self.store.page(task.id).fails, 0)
+
+    def test_deleting_the_task_deletes_its_page(self) -> None:
+        task = self.watch()
+        self.assertFalse(self.store.delete(2, task.id))
+        self.assertIsNotNone(self.store.page(task.id))
+        self.assertTrue(self.store.delete(1, task.id))
+        self.assertIsNone(self.store.page(task.id))
+
+    def test_purged_tasks_take_their_pages(self) -> None:
+        task = self.watch()
+        self.store.pause_chat(1, PAUSE_ACCESS, now=NOW)
+        self.assertEqual(self.store.purge(now=NOW + ACCESS_PAUSE_KEEP_SECONDS + 1), 1)
+        self.assertIsNone(self.store.page(task.id))
+
+    def test_a_file_from_an_older_release_gains_the_url_column(self) -> None:
+        self.store.close()
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute("DROP TABLE tasks")
+            conn.execute(
+                "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, "
+                "kind TEXT NOT NULL, text TEXT NOT NULL, schedule TEXT NOT NULL, tz TEXT NOT NULL, "
+                "lang TEXT NOT NULL, next_run REAL, status TEXT NOT NULL DEFAULT 'active', "
+                "pause_reason TEXT NOT NULL DEFAULT '', paused_at REAL, fails INTEGER NOT NULL "
+                "DEFAULT 0, last_run REAL, created_at REAL NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO tasks (chat_id, kind, text, schedule, tz, lang, next_run, created_at) "
+                "VALUES (1, 'reminder', 'старая', ?, 'UTC', 'ru', ?, ?)",
+                (Schedule(repeat="daily", hour=9, minute=0).to_json(), NOW + 60, NOW),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.store = TaskStore(self.path)
+        (old,) = self.store.list(1)
+        self.assertEqual((old.text, old.url), ("старая", ""))
+        self.assertIsNotNone(self.watch())
+
+
+class GaveUpRunTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_task_that_gave_up_is_paused_without_a_retry(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AsyncTaskStore(TaskStore(f"{tmp.name}/t.sqlite3"))
+        self.addCleanup(store.close)
+        task = await store.call(
+            "add",
+            1,
+            KIND_MONITOR,
+            "цена",
+            Schedule(repeat="daily", hour=14, minute=0),
+            BERLIN,
+            "ru",
+            now=NOW - 3600,
+            url="https://e.example.com/",
+            page="x",
+        )
+        sent: list = []
+
+        async def send(t):
+            sent.append(t.id)
+            raise TaskGaveUp
+
+        async def allowed(_chat: int) -> bool:
+            return True
+
+        runner = TaskRunner(store, send=send, has_access=allowed, clock=lambda: NOW)
+        await runner.tick()
+        self.assertEqual(sent, [task.id])
+        after = await store.call("get", task.id)
+        self.assertEqual((after.status, after.pause_reason), ("paused", PAUSE_ERROR))
+        await runner.tick()
+        self.assertEqual(sent, [task.id])
