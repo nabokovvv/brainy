@@ -38,6 +38,7 @@ from brainy_core.inference import (
     ChatResult,
     InferenceProvider,
     ProviderModel,
+    ProviderError,
     ProviderResponseError,
     ToolCall,
     ToolSpec,
@@ -355,7 +356,11 @@ class WebAgent:
             )
             try:
                 result = await self._complete(request, llm_gate, on_text)
-            except ProviderResponseError:
+            except (ProviderError, TimeoutError):
+                # An empty, failed or timed-out closing call after a tool already
+                # produced something (a picture, a file, a task card) must not
+                # throw that away: the caller would answer again without tools
+                # and contradict what the user already sees.
                 if not bag.any:
                     raise
                 # Only the closing sentence came back empty: the picture or file

@@ -672,6 +672,32 @@ class WebAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer.files, ("file:x.md",))
         self.assertEqual(answer.text, "")
 
+    async def test_a_closing_turn_that_times_out_after_a_file_keeps_the_file(self) -> None:
+        from brainy_core.inference import ToolSpec
+        from brainy_core.tool_agent import AgentTool
+
+        spec = ToolSpec(
+            name="send_file",
+            description="file",
+            parameters={"type": "object", "properties": {}, "required": []},
+        )
+
+        async def handler(arguments, bag, on_progress):
+            bag.files.append("file:x.md")
+            return "The file was created."
+
+        class TimeoutAfterFile(ScriptedProvider):
+            async def chat(self, request):
+                if self._results:
+                    return await super().chat(request)
+                raise TimeoutError
+
+        provider = TimeoutAfterFile(_calls(("f1", "send_file", '{"filename": "x.md"}')))
+        answer = await _agent(provider).run(
+            "file please", "en", extra_tools=(AgentTool(spec=spec, handler=handler),)
+        )
+        self.assertEqual(answer.files, ("file:x.md",))
+
     async def test_extra_tools_run_after_a_search_and_their_artifacts_come_back(self) -> None:
         from brainy_core.inference import ToolSpec
         from brainy_core.tool_agent import AgentTool

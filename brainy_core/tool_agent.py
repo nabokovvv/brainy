@@ -27,6 +27,7 @@ from brainy_core.inference import (
     ChatResult,
     ChatStreamEvent,
     InferenceProvider,
+    ProviderError,
     ProviderResponseError,
     ToolCall,
     ToolSpec,
@@ -178,7 +179,11 @@ class ToolAgent:
                     # The budget went into thinking. One retry with room beats
                     # answering with nothing on a request the model did handle.
                     result = await self._complete(messages, on_text, self._retry_output_tokens)
-            except ProviderResponseError:
+            except (ProviderError, TimeoutError):
+                # An empty, failed or timed-out closing call after a tool already
+                # produced something (a picture, a file, a task card) must not
+                # throw that away: the caller would answer again without tools
+                # and contradict what the user already sees.
                 if not bag.any:
                     raise
                 # Only the closing sentence came back empty (a live gemma4:e2b did

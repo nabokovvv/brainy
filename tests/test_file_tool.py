@@ -230,6 +230,42 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProviderTimeoutError):
             await agent.run("файл", "ru")
 
+    async def test_a_closing_call_that_times_out_keeps_what_the_tool_made(self) -> None:
+        # Live: the reminder card was shown, the closing call hit the 60 s limit,
+        # and the bot answered again without tools ("I can't set reminders").
+        import asyncio
+
+        from brainy_core.inference import ProviderUnavailableError
+
+        for error in (
+            TimeoutError(),
+            asyncio.TimeoutError(),
+            ProviderTimeoutError("x"),
+            ProviderUnavailableError("x"),
+        ):
+            with self.subTest(error=type(error).__name__):
+
+                class _Closing(_Provider):
+                    async def chat(self, request: ChatRequest) -> ChatResult:
+                        if self._results:
+                            return await super().chat(request)
+                        raise error
+
+                writer = _Writer()
+                reply = await FileToolAgent(_Closing(_result(tool_calls=(_call(),))), writer).run(
+                    "файл", "ru"
+                )
+                self.assertEqual(len(reply.files), 1)
+                self.assertEqual(reply.text, "")
+
+    async def test_a_timeout_before_any_tool_still_reaches_the_caller(self) -> None:
+        class _Slow(_Provider):
+            async def chat(self, request: ChatRequest) -> ChatResult:
+                raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            await FileToolAgent(_Slow(), _Writer()).run("файл", "ru")
+
     async def test_an_unknown_tool_is_rejected_without_a_file(self) -> None:
         other = ToolCall(id="x", name="delete_everything", arguments="{}")
         provider = _Provider(_result(tool_calls=(other,)), _result("не могу"))
