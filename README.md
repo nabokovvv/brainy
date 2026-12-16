@@ -154,6 +154,16 @@ MarkdownV2/plain persistent-message path. A transport timeout is inherently ambi
 because Bot API sends have no idempotency key; Brainy prioritizes delivery, so that rare
 case may produce a duplicate final instead of silently losing the answer.
 
+## Own search (SearXNG)
+
+`SEARXNG_URL` points at a private SearXNG (JSON API; ours runs on the Orange Pi,
+tailnet only). When set, Web ON asks it first; the paid rotation (Tavily, Brave,
+SerpAPI, OmniRoute) is used only when SearXNG fails or returns fewer than
+`SEARXNG_MIN_RESULTS` (3) results. Identical queries are reused for
+`SEARCH_CACHE_HOURS` (6). Every 30 min the bot asks SearXNG which engines still
+answer and alerts the owner (`OPS_ALERT_COMMAND`) when it is down or fewer than two
+engines answer. The per-question search limit is unchanged.
+
 ## Bot instructions (prompts)
 
 Every system prompt the bot sends lives in `prompts.toml`, split into `[free]`

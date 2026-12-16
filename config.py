@@ -110,6 +110,10 @@ class Settings:
     serpapi_api_key: str | None
     serpapi_monthly_limit: int
     omnirouter_search_monthly_limit: int
+    # Self-hosted SearXNG asked before the paid rotation; empty = off.
+    searxng_url: str
+    searxng_min_results: int
+    search_cache_hours: float
     user_settings_path: str
     # Access codes sold outside the bot. Off: everyone has everything (the old
     # behaviour). On: a chat without a live code gets the free mode.
@@ -236,6 +240,13 @@ class Settings:
                 default=1000,
                 name="OMNIROUTER_SEARCH_MONTHLY_LIMIT",
             ),
+            searxng_url=(source.get("SEARXNG_URL") or "").strip(),
+            searxng_min_results=_env_int(
+                source.get("SEARXNG_MIN_RESULTS"), default=3, name="SEARXNG_MIN_RESULTS"
+            ),
+            search_cache_hours=_env_float(
+                source.get("SEARCH_CACHE_HOURS"), default=6.0, name="SEARCH_CACHE_HOURS"
+            ),
             user_settings_path=source.get(
                 "USER_SETTINGS_PATH", "~/.local/state/brainy/settings.sqlite3"
             ).strip(),
@@ -361,8 +372,14 @@ class Settings:
                 errors.append(f"{name} must be positive")
         if web_required and self.search_backend != "rotation":
             errors.append("Web search requires SEARCH_BACKEND=rotation")
+        if self.searxng_url and not self.searxng_url.startswith(("http://", "https://")):
+            errors.append("SEARXNG_URL must start with http:// or https://")
+        if self.searxng_min_results < 1:
+            errors.append("SEARXNG_MIN_RESULTS must be positive")
+        if self.search_cache_hours < 0:
+            errors.append("SEARCH_CACHE_HOURS must not be negative")
         if web_required and not any(
-            (self.brave_search_api_key, self.tavily_api_key, self.serpapi_api_key)
+            (self.brave_search_api_key, self.tavily_api_key, self.serpapi_api_key, self.searxng_url)
         ):
             errors.append("Web search requires at least one search provider API key")
 

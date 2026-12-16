@@ -115,7 +115,14 @@ from brainy_core.documents import (
 )
 from brainy_core.query_planner import plan_search_queries
 from brainy_core import ops_alerts
-from brainy_core.providers.web_search import RotatingSearchProvider, build_rotating_provider
+from brainy_core.providers.searxng import (
+    EngineWatch,
+    SearchCache,
+    SearxngFirstProvider,
+    SearxngSearchProvider,
+)
+from brainy_core.providers.web_search import build_rotating_provider
+from brainy_core.search import SearchProvider
 from brainy_core.scheduling import StablePriorityQueue
 from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
 from brainy_core.voice import RumbleTranscriber, WhisperCppTranscriber, WhisperTranscriber
@@ -236,6 +243,8 @@ ACTION_TASK_OFF = "TASK_OFF_"
 _TASK_DRAFT_SECONDS = 15 * 60
 _TASK_MAX_DRAFTS = 3
 _TASKS_TICK_SECONDS = 20
+# How often the own SearXNG is asked which engines still answer.
+_SEARXNG_PROBE_SECONDS = 30 * 60
 _FEEDBACK_MAX_CHARS = 3_000
 _FEEDBACK_PROMPT_SECONDS = 15 * 60
 # Per chat: enough for a real conversation with the developer, not a flood of DMs.
@@ -1631,6 +1640,25 @@ def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
         # finds the run still going leaves it alone.
         batch=10,
     )
+
+
+async def _searxng_probe(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Every 30 min: one plain query to SearXNG; alert when engines drop out."""
+
+    provider = context.application.bot_data.get("search_provider")
+    watch = context.application.bot_data.get("searxng_watch")
+    if not isinstance(provider, SearxngFirstProvider) or watch is None:
+        return
+    try:
+        engines: set[str] | None = await asyncio.wait_for(provider.probe(), timeout=15)
+    except Exception as exc:
+        logger.warning("SearXNG probe failed type=%s", type(exc).__name__)
+        engines = None
+    else:
+        logger.info("SearXNG probe engines=%s", ",".join(sorted(engines)))
+    message = watch.record(engines)
+    if message:
+        ops_alerts.get_alerter().fire("searxng", message, cooldown=0)
 
 
 async def _tasks_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3815,12 +3843,21 @@ async def main_async() -> None:
     # Search resources are created once per process and shared by the Web ON
     # gateway. Providers do not perform network I/O during construction.
     search_client: httpx.AsyncClient | None = None
-    search_provider: RotatingSearchProvider | None = None
+    search_provider: SearchProvider | None = None
     page_client = None
     page_fetcher = None
     if config.SETTINGS.search_backend == "rotation":
         search_client = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0))
         search_provider = build_rotating_provider(config.SETTINGS, search_client)
+        if config.SETTINGS.searxng_url:
+            # Own SearXNG first (no quota); the paid rotation only as a fallback.
+            search_provider = SearxngFirstProvider(
+                SearxngSearchProvider(search_client, config.SETTINGS.searxng_url),
+                search_provider,
+                min_results=config.SETTINGS.searxng_min_results,
+                cache=SearchCache(config.SETTINGS.search_cache_hours * 3600),
+            )
+            logger.info("Web search: SearXNG first, paid rotation as fallback")
         if search_provider is None:
             logger.warning("No search provider keys configured; Web ON is unavailable")
         try:
@@ -3977,6 +4014,11 @@ async def main_async() -> None:
             # One tick at a time, one task at a time: see brainy_core/tasks.py.
             application.job_queue.run_repeating(
                 _tasks_tick, interval=_TASKS_TICK_SECONDS, first=5, name="tasks"
+            )
+        if isinstance(search_provider, SearxngFirstProvider):
+            application.bot_data["searxng_watch"] = EngineWatch()
+            application.job_queue.run_repeating(
+                _searxng_probe, interval=_SEARXNG_PROBE_SECONDS, first=60, name="searxng"
             )
 
         while True:
