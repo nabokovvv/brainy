@@ -132,6 +132,12 @@ class Settings:
     ops_alert_cooldown_seconds: int
     ops_alert_error_threshold: int
     ops_alert_error_window_seconds: int
+    # A weekly aggregate usage report to the owner (through OPS_ALERT_COMMAND).
+    # Only counters and week-scoped pseudonymous tags are stored; see
+    # brainy_core/weekly_analytics.py.
+    weekly_report_enabled: bool
+    analytics_db_path: str
+    analytics_key_path: str
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -277,6 +283,13 @@ class Settings:
                 default=600,
                 name="OPS_ALERT_ERROR_WINDOW_SECONDS",
             ),
+            weekly_report_enabled=_env_bool(source.get("WEEKLY_REPORT_ENABLED"), default=False),
+            analytics_db_path=source.get(
+                "ANALYTICS_DB_PATH", "~/.local/state/brainy/analytics.sqlite3"
+            ).strip(),
+            analytics_key_path=source.get(
+                "ANALYTICS_KEY_PATH", "~/.local/state/brainy/analytics.key"
+            ).strip(),
         )
 
     def validate(self, *, require_telegram: bool = False, require_web: bool | None = None) -> None:
@@ -378,6 +391,11 @@ class Settings:
             errors.append("SEARXNG_MIN_RESULTS must be positive")
         if self.search_cache_hours < 0:
             errors.append("SEARCH_CACHE_HOURS must not be negative")
+        if self.weekly_report_enabled:
+            if not self.ops_alert_command:
+                errors.append("WEEKLY_REPORT_ENABLED needs OPS_ALERT_COMMAND to deliver the report")
+            if not self.analytics_db_path or not self.analytics_key_path:
+                errors.append("ANALYTICS_DB_PATH and ANALYTICS_KEY_PATH must be non-empty")
         if web_required and not any(
             (self.brave_search_api_key, self.tavily_api_key, self.serpapi_api_key, self.searxng_url)
         ):

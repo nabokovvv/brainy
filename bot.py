@@ -13,7 +13,8 @@ import time
 import zipfile
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from datetime import time as dt_time
 from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -122,6 +123,7 @@ from brainy_core.providers.searxng import (
     SearxngSearchProvider,
 )
 from brainy_core.providers.web_search import build_rotating_provider
+from brainy_core.weekly_analytics import WeeklyAnalytics, week_start
 from brainy_core.search import SearchProvider
 from brainy_core.scheduling import StablePriorityQueue
 from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
@@ -200,8 +202,16 @@ def _failure_text(translator, key: str, lang: str) -> str:
     """The "it did not work" reply; each one counts toward the error-burst alert."""
 
     ops_alerts.get_alerter().record_user_error(key)
+    if key in ops_alerts.ERROR_SPIKE_KEYS and _weekly_analytics is not None:
+        try:
+            _weekly_analytics.record("question_errors")
+        except Exception as exc:
+            logger.warning("Analytics counter failed type=%s", type(exc).__name__)
     return translator.get_string(key, lang)
 
+
+# Set once in main_async; None keeps every counter a no-op (tests, feature off).
+_weekly_analytics: WeeklyAnalytics | None = None
 
 _draft_ids = itertools.count(1)
 _DRAFT_UPDATE_INTERVAL_SECONDS = 0.35
@@ -1264,6 +1274,13 @@ async def _handle_task_callback(
             url=draft.url,
             page=draft.page if draft.kind == KIND_MONITOR else None,
         )
+        if task is not None:
+            _count(
+                {
+                    KIND_REMINDER: "reminders_created",
+                    KIND_MONITOR: "monitors_created",
+                }.get(task.kind, "tasks_created")
+            )
         if task is None:
             late = draft.schedule.repeat == REPEAT_ONCE and draft.schedule.at <= now
             limit_key = "task_limit" if draft.kind == KIND_REMINDER else "task_limit_request"
@@ -1395,6 +1412,7 @@ def _build_task_runner(application, store: AsyncTaskStore) -> TaskRunner:
     async def send(task: Task) -> None:
         message = f"⏰ {task.text}"
         await send_plain(task.chat_id, message, _task_off_keyboard(translator, task))
+        _count("tasks_completed")
         # So "move it an hour later" or "what was that about" has something to refer to.
         add_turn(
             task.chat_id,
@@ -1495,6 +1513,7 @@ def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
                 reply_markup=_task_off_keyboard(translator, task),
                 link_preview_options=link_preview or LinkPreviewOptions(is_disabled=True),
             )
+            _count("tasks_completed")
         except Exception as exc:
             if _is_forbidden(exc):
                 raise TaskBlocked from exc
@@ -1661,6 +1680,56 @@ async def _searxng_probe(context: ContextTypes.DEFAULT_TYPE) -> None:
         ops_alerts.get_alerter().fire("searxng", message, cooldown=0)
 
 
+def _count(name: str, amount: int = 1) -> None:
+    """Add to a weekly aggregate counter; analytics must never break a reply."""
+
+    if _weekly_analytics is None:
+        return
+    try:
+        _weekly_analytics.record(name, amount)
+    except Exception as exc:
+        logger.warning("Analytics counter failed type=%s", type(exc).__name__)
+
+
+def _count_active(context: ContextTypes.DEFAULT_TYPE, chat_id: int | None) -> None:
+    """Mark a chat active this week (free or paid right now); stores no chat id."""
+
+    if _weekly_analytics is None or chat_id is None:
+        return
+    try:
+        _weekly_analytics.active(chat_id, paid=_has_full_access(context))
+    except Exception as exc:
+        logger.warning("Analytics activity failed type=%s", type(exc).__name__)
+
+
+async def _weekly_report(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Monday: report the week that just ended to the owner, once.
+
+    The week is closed only after the alert command accepted the message, so a
+    failed delivery is retried by the next run instead of being lost.
+    """
+
+    analytics = _weekly_analytics
+    if analytics is None:
+        return
+    try:
+        week = week_start(time.time()) - timedelta(days=7)
+        # Tags of weeks that were never reported are not kept around.
+        analytics.drop_stale_tags(week)
+        if analytics.has_report(week) or not analytics.has_data(week):
+            return
+        sent = await ops_alerts.get_alerter().send(
+            "weekly_report", analytics.format_report(week), cooldown=0
+        )
+        if sent:
+            analytics.commit_report(week)
+            logger.info("Weekly report sent week=%s", week.isoformat())
+        else:
+            logger.warning("Weekly report not delivered week=%s; will retry", week.isoformat())
+    except Exception as exc:
+        logger.error("Weekly report failed type=%s", type(exc).__name__)
+
+
 async def _tasks_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
     runner = context.application.bot_data.get("task_runner")
     if runner is not None:
@@ -1733,6 +1802,7 @@ async def _handle_feedback_callback(
         pass
 
     confirm_key = "feedback_recorded_up" if vote == "up" else "feedback_recorded_down"
+    _count("likes" if vote == "up" else "dislikes")
     await query.answer(text=translator.get_string(confirm_key, lang))
 
 
@@ -2825,6 +2895,8 @@ async def worker(name: str, queue: StablePriorityQueue, app_data: dict):
             query = request.query
             lang = request.language
             route_intent = request.route_intent
+            _count("questions")
+            _count_active(context, chat_id)
 
             llm_semaphore = context.application.bot_data["llm_semaphore"]
             if route_intent is RouteIntent.LOCAL and llm_semaphore.locked():
@@ -3601,6 +3673,7 @@ async def _send_payload_file(update: Update, payload: FilePayload, lang: str) ->
         await _send_with_retry(
             lambda: message.reply_document(fresh_file(), caption=caption, do_quote=False)
         )
+        _count("files_sent")
     except Exception as exc:
         # The sentence the model wrote is still worth sending; only the file is
         # lost, and it is logged without its content.
@@ -3629,6 +3702,7 @@ async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) ->
 
     try:
         await _send_with_retry(lambda: message.reply_photo(fresh_file(), caption=caption))
+        _count("images_sent")
         return
     except Exception as exc:
         # BadRequest is the common case (Telegram refuses this file as a photo),
@@ -3639,6 +3713,7 @@ async def _send_drawn_image(update: Update, image: GeneratedImage, lang: str) ->
         await _send_with_retry(
             lambda: message.reply_document(fresh_file(), caption=caption, do_quote=False)
         )
+        _count("images_sent")
     except Exception as exc:
         # The reply itself is still worth sending; only the picture is lost.
         logger.error("Picture could not be delivered type=%s", type(exc).__name__)
@@ -3788,6 +3863,14 @@ async def main_async() -> None:
         access_path.parent.mkdir(parents=True, exist_ok=True)
         access_store = AsyncAccessStore(AccessStore(str(access_path)))
         access_path.chmod(0o600)
+    global _weekly_analytics
+    weekly_analytics = None
+    if config.SETTINGS.weekly_report_enabled:
+        weekly_analytics = WeeklyAnalytics(
+            config.SETTINGS.analytics_db_path, config.SETTINGS.analytics_key_path
+        )
+        _weekly_analytics = weekly_analytics
+        logger.info("Weekly usage report enabled")
     tasks_store = None
     if config.SETTINGS.tasks_enabled:
         tasks_path = Path(config.SETTINGS.tasks_db_path).expanduser()
@@ -3856,6 +3939,7 @@ async def main_async() -> None:
                 search_provider,
                 min_results=config.SETTINGS.searxng_min_results,
                 cache=SearchCache(config.SETTINGS.search_cache_hours * 3600),
+                on_event=_count,
             )
             logger.info("Web search: SearXNG first, paid rotation as fallback")
         if search_provider is None:
@@ -4015,6 +4099,18 @@ async def main_async() -> None:
             application.job_queue.run_repeating(
                 _tasks_tick, interval=_TASKS_TICK_SECONDS, first=5, name="tasks"
             )
+        if weekly_analytics is not None:
+            application.job_queue.run_daily(
+                _weekly_report,
+                time=dt_time(6, 0, tzinfo=timezone.utc),
+                days=(1,),  # PTB: 0 = Sunday, 1 = Monday
+                name="weekly_report",
+            )
+            # A Monday that was missed (restart) or a failed delivery is retried
+            # daily; a week already reported is skipped, so this never repeats.
+            application.job_queue.run_repeating(
+                _weekly_report, interval=6 * 60 * 60, first=120, name="weekly_report_retry"
+            )
         if isinstance(search_provider, SearxngFirstProvider):
             application.bot_data["searxng_watch"] = EngineWatch()
             application.job_queue.run_repeating(
@@ -4075,6 +4171,14 @@ async def main_async() -> None:
             await _best_effort_cleanup("access_store.close", access_store.close)
         if tasks_store is not None:
             await _best_effort_cleanup("tasks_store.close", tasks_store.close)
+        if weekly_analytics is not None:
+            _weekly_analytics = None
+
+            # Same thread as every counter write: sqlite3 connections are thread-bound.
+            async def _close_analytics() -> None:
+                weekly_analytics.close()
+
+            await _best_effort_cleanup("weekly_analytics.close", _close_analytics)
         if application_initialized:
             await _best_effort_cleanup("application.shutdown", application.shutdown)
         logger.info("Bot has been shut down.")

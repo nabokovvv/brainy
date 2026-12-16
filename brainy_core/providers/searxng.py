@@ -171,17 +171,35 @@ class SearxngFirstProvider:
         *,
         min_results: int = 3,
         cache: SearchCache | None = None,
+        on_event: Callable[[str], None] | None = None,
     ) -> None:
         self._searxng = searxng
         self._fallback = fallback
         self._min_results = min_results
         self._cache = cache
+        self._on_event = on_event
+
+    def _emit(self, event: str) -> None:
+        # Aggregate counters only; a broken counter must never break a search.
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:
+                logger.warning("Search event hook failed event=%s", event)
 
     async def search(self, request: SearchQuery) -> Sequence[SearchResult]:
+        try:
+            return await self._search(request)
+        except WebSearchError:
+            self._emit("search_errors")
+            raise
+
+    async def _search(self, request: SearchQuery) -> Sequence[SearchResult]:
         if self._cache is not None:
             cached = self._cache.get(request)
             if cached is not None:
                 logger.info("Search served source=cache results=%s", len(cached))
+                self._emit("search_cache")
                 return cached
         own: tuple[SearchResult, ...] = ()
         try:
@@ -193,6 +211,9 @@ class SearxngFirstProvider:
             if not own and self._fallback is None:
                 raise SearchUnavailableError("searxng returned nothing")
             return self._store(request, own, "searxng")
+        # Counted when the paid rotation is asked, whatever it answers: this is
+        # the number that eats the monthly quota.
+        self._emit("search_paid_fallback")
         try:
             paid = tuple(await self._fallback.search(request))
         except WebSearchError:
@@ -207,6 +228,8 @@ class SearxngFirstProvider:
         self, request: SearchQuery, results: tuple[SearchResult, ...], source: str
     ) -> tuple[SearchResult, ...]:
         logger.info("Search served source=%s results=%s", source, len(results))
+        if source == "searxng":
+            self._emit("search_searxng")
         if self._cache is not None:
             self._cache.put(request, results)
         return results
