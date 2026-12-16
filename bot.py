@@ -244,7 +244,7 @@ _TASK_DRAFT_SECONDS = 15 * 60
 _TASK_MAX_DRAFTS = 3
 _TASKS_TICK_SECONDS = 20
 # How often the own SearXNG is asked which engines still answer.
-_SEARXNG_PROBE_SECONDS = 30 * 60
+_SEARXNG_PROBE_SECONDS = 6 * 60 * 60
 _FEEDBACK_MAX_CHARS = 3_000
 _FEEDBACK_PROMPT_SECONDS = 15 * 60
 # Per chat: enough for a real conversation with the developer, not a flood of DMs.
@@ -1643,7 +1643,7 @@ def _build_request_runner(application, store: AsyncTaskStore) -> TaskRunner:
 
 
 async def _searxng_probe(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Every 30 min: one plain query to SearXNG; alert when engines drop out."""
+    """Every 6 h: one plain query to SearXNG; alert when engines drop out."""
 
     provider = context.application.bot_data.get("search_provider")
     watch = context.application.bot_data.get("searxng_watch")

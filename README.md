@@ -160,7 +160,7 @@ case may produce a duplicate final instead of silently losing the answer.
 tailnet only). When set, Web ON asks it first; the paid rotation (Tavily, Brave,
 SerpAPI, OmniRoute) is used only when SearXNG fails or returns fewer than
 `SEARXNG_MIN_RESULTS` (3) results. Identical queries are reused for
-`SEARCH_CACHE_HOURS` (6). Every 30 min the bot asks SearXNG which engines still
+`SEARCH_CACHE_HOURS` (6). Every 6 hours the bot asks SearXNG which engines still
 answer and alerts the owner (`OPS_ALERT_COMMAND`) when it is down or fewer than two
 engines answer. The per-question search limit is unchanged.
 
