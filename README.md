@@ -154,6 +154,16 @@ MarkdownV2/plain persistent-message path. A transport timeout is inherently ambi
 because Bot API sends have no idempotency key; Brainy prioritizes delivery, so that rare
 case may produce a duplicate final instead of silently losing the answer.
 
+## Bot instructions (prompts)
+
+Every system prompt the bot sends lives in `prompts.toml`, split into `[free]`
+(no access: plain chat, no tools) and `[paid]` (tools, web, scheduled tasks, page
+watches), plus `[shared]` and `[personas]`. Edit the wording there and restart the
+bot (`launchctl kickstart -k gui/$(id -u)/com.askbrainy.bot`). `{placeholders}` are
+filled in by the code: the bot refuses to start if one is dropped, renamed or
+added, or if a section is missing, and logs which one. `BRAINY_PROMPTS_FILE`
+points the bot at another file.
+
 ## Local quality gates
 
 Run the complete Stage 0 gate before committing code:

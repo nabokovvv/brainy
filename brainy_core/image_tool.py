@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 from brainy_core.images import REASON_LIMIT, GeneratedImage, ImageError
 from brainy_core.inference import ChatMessage, InferenceProvider, ToolSpec
+from brainy_core import prompts
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.reply_language import reply_language_rule
 from brainy_core.tool_agent import (
@@ -90,16 +91,7 @@ class ImageReply:
 
 def image_system_prompt(language: str, persona: str = DEFAULT_PERSONA) -> str:
     return with_persona(
-        "You are Brainy, a fast and helpful multilingual Telegram assistant with one tool, "
-        "generate_image, that draws a picture and sends it to the user as a photo. Call it "
-        "only when the user asks you to draw or generate a picture; for every other "
-        "request answer directly without it. When you call it, describe the picture fully "
-        "in English: subject, style, colours, lighting. After the picture is delivered, "
-        "reply with one short sentence - do not describe the image back to the user and do "
-        "not paste the prompt. "
-        + reply_language_rule(language)
-        + " Keep the answer concise unless detail is necessary.",
-        persona,
+        prompts.render("paid.images.agent", language_rule=reply_language_rule(language)), persona
     )
 
 
@@ -140,11 +132,7 @@ def image_agent_tool(
 def _system_prompt(language: str, persona: str, allow_images: bool) -> str:
     if not allow_images:
         return with_persona(
-            "You are Brainy, a fast and helpful multilingual Telegram assistant. "
-            "Answer the user's request directly and accurately, and say plainly if you do "
-            "not know something. "
-            + reply_language_rule(language)
-            + " Keep the answer concise unless detail is necessary.",
+            prompts.render("paid.images.no_tool", language_rule=reply_language_rule(language)),
             persona,
         )
     return image_system_prompt(language, persona)

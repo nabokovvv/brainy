@@ -821,7 +821,7 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bot.user_job_trackers.pop(chat_id, None)
 
     def test_the_voice_note_asks_for_a_light_cleanup_and_nothing_invented(self) -> None:
-        note = bot.VOICE_TURN_NOTE
+        note = bot._voice_turn("")
         self.assertIn("transcribed automatically", note)
         self.assertIn("fix punctuation", note)
         self.assertIn("do not summarise, add or drop anything", note)
@@ -1573,6 +1573,67 @@ class _DrawProvider:
                 ),
             )
         return ChatResult(text="Готово.", model=self.model, latency_ms=20)
+
+
+class _ToolsDownProvider(_DrawProvider):
+    """Tools are offered, the tool call breaks, the plain answer works."""
+
+    async def chat(self, request: object) -> ChatResult:
+        self.requests.append(request)
+        if request.tools:
+            from brainy_core.inference import ProviderUnavailableError
+
+            raise ProviderUnavailableError("down")
+        return ChatResult(text="Ответ.", model=self.model, latency_ms=20)
+
+    async def stream_chat(self, request: object):
+        yield SimpleNamespace(delta="", result=await self.chat(request))
+
+
+class ToolsFailedPromptTests(unittest.IsolatedAsyncioTestCase):
+    """A paid user whose tools broke is not told the bot cannot do it."""
+
+    async def _answer(self, *, paid: bool) -> str:
+        provider = _ToolsDownProvider()
+        message = _ImageMessage()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=44),
+            effective_user=SimpleNamespace(id=7, is_bot=False),
+            message=message,
+            effective_message=message,
+        )
+        context = SimpleNamespace(
+            bot=_Bot(),
+            chat_data={"language": "ru"},
+            application=SimpleNamespace(
+                bot_data={
+                    "translator": _Translator(),
+                    "llm_semaphore": asyncio.Semaphore(1),
+                    "inference_provider": provider,
+                    "image_tool_budget": bot.ImageToolBudget(
+                        _ImageGeneratorStub(), DailyAttemptLimiter(5), asyncio.Semaphore(1)
+                    ),
+                }
+            ),
+        )
+        with (
+            patch.object(bot, "_has_full_access", lambda _context: paid),
+            patch.object(bot, "send_rich", lambda *args, **kwargs: asyncio.sleep(0)),
+        ):
+            await bot.fast_reply_handler(update, context, "напомни через 5 минут")
+        plain = [r for r in provider.requests if not r.tools]
+        self.assertEqual(len(plain), 1)
+        return plain[0].messages[0].content
+
+    async def test_paid_user_hears_it_failed_not_that_it_is_impossible(self) -> None:
+        system = await self._answer(paid=True)
+        self.assertNotIn("cannot set reminders", system)
+        self.assertIn("did not work for this reply", system)
+
+    async def test_free_user_keeps_the_plain_prompt(self) -> None:
+        system = await self._answer(paid=False)
+        self.assertIn("cannot set reminders", system)
+        self.assertNotIn("did not work", system)
 
 
 class ImageToolReplyTests(unittest.IsolatedAsyncioTestCase):

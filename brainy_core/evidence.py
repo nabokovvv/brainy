@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from brainy_core.citations import rank_sources
 from brainy_core.inference import ChatMessage, ChatRequest, InferenceProvider
+from brainy_core import prompts
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.search import SearchProvider, SearchQuery, SearchResult
 
@@ -178,12 +179,7 @@ class GroundedSynthesizer:
     ) -> ChatRequest:
         context = "\n\n".join(item.text for item in bundle.items)
         system_prompt = with_persona(
-            "You are Brainy, a helpful multilingual Telegram assistant with web access. "
-            "Answer the question using only the web context below. If the context does not "
-            "contain the answer, say so briefly instead of guessing. Reply in the language "
-            f"identified by code '{language}'. Write plain prose only. "
-            "Keep the answer concise unless detail is necessary. ",
-            persona,
+            prompts.render("paid.web.grounded", language=language), persona
         )
         user_prompt = f"Question: {query}\n\nWeb context:\n{context}"
         return ChatRequest(

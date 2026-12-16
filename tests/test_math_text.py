@@ -5,7 +5,8 @@ from __future__ import annotations
 import unittest
 
 from brainy_core.file_export import blocks_to_text, export_file, parse_blocks
-from brainy_core.math_text import MATH_RULE, latex_to_text
+from brainy_core import prompts
+from brainy_core.math_text import latex_to_text
 
 
 class LatexToTextTests(unittest.TestCase):
@@ -51,7 +52,7 @@ class LatexToTextTests(unittest.TestCase):
             self.assertEqual(latex_to_text(source), source)
 
     def test_the_rule_forbids_latex(self) -> None:
-        self.assertIn("never LaTeX", MATH_RULE)
+        self.assertIn("never LaTeX", prompts.text("shared.math"))
 
 
 class FileFormulaTests(unittest.TestCase):

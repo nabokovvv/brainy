@@ -57,7 +57,8 @@ from brainy_core import (
     build_fast_chat_request,
 )
 from brainy_core.inference import ChatMessage
-from brainy_core.use_cases import DOCUMENT_NOTE
+from brainy_core import prompts
+from brainy_core.use_cases import document_note
 from brainy_core.persona import (
     ALL_PERSONAS,
     DEFAULT_PERSONA,
@@ -1979,17 +1980,9 @@ async def _publish_draft_updates(
 # reached the model before the voice existed, and the model said it cannot hear.
 _voice_in_progress: dict[int, int] = {}
 
-VOICE_TURN_NOTE = (
-    "[Voice message, transcribed automatically by the app; the user already sees this raw "
-    "transcript. If the user asks for it as text, reply with the cleaned-up transcript only: "
-    "fix punctuation (commas, dashes, full stops, sentence breaks), spelling and clearly wrong "
-    "word endings. Keep the speaker's words, their order and the meaning; do not summarise, "
-    "add or drop anything, and do not guess words that are unclear.]"
-)
-
 
 def _voice_turn(transcript: str) -> str:
-    return f"{VOICE_TURN_NOTE}\n{transcript}"
+    return f"{prompts.text('shared.voice_note')}\n{transcript}"
 
 
 def _schedule_buffered(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -2214,6 +2207,8 @@ async def _stream_fast_reply(
     documents,
     max_output_tokens: int,
     draft_updates: asyncio.Queue[str],
+    *,
+    tools_failed: bool = False,
 ):
     """One ordinary reply, streamed when the provider can stream it."""
 
@@ -2225,6 +2220,7 @@ async def _stream_fast_reply(
         images=images,
         documents=documents,
         max_output_tokens=max_output_tokens,
+        tools_failed=tools_failed,
     )
     stream_chat = getattr(provider, "stream_chat", None)
     if not callable(stream_chat):
@@ -2304,14 +2300,17 @@ async def fast_reply_handler(
             # message is answered in one request that carries both the
             # attachment and the tools - splitting them dropped the file.
             user_message=_fast_user_turn(query, lang, context, images, extracted),
-            system_suffix=DOCUMENT_NOTE if extracted else "",
+            system_suffix=document_note() if extracted else "",
             # Free mode is the plain chat: no pictures, no files.
             allow_tools=_has_full_access(context),
             material=_writer_material(extracted, history),
             llm_gate=llm_semaphore,
             on_text=lambda text: _queue_latest_draft(draft_updates, strip_think(text) or ""),
         )
-        if tools_reply is not None:
+        # A paid user whose tools broke on this reply still has them: the plain
+        # answer must not claim "I cannot set reminders", only that it failed.
+        tools_failed = tools_reply is _TOOLS_FAILED
+        if tools_reply is not None and not tools_failed:
             final_answer = tools_reply.text
             drawn = tools_reply.images
             files = tools_reply.files
@@ -2335,6 +2334,7 @@ async def fast_reply_handler(
                     extracted,
                     FAST_MAX_OUTPUT_TOKENS,
                     draft_updates,
+                    tools_failed=tools_failed,
                 )
                 final_answer = result.text
                 model_name = result.model.name
@@ -3467,6 +3467,12 @@ def _artifact_tools(
     return tools, can_draw, can_send_file, show_progress
 
 
+# _tools_reply's answer when the tools were offered and the call broke: the
+# caller answers without them, telling the user it failed rather than that the
+# bot cannot do it.
+_TOOLS_FAILED = object()
+
+
 async def _tools_reply(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -3481,11 +3487,12 @@ async def _tools_reply(
     user_message: ChatMessage | None = None,
     system_suffix: str = "",
     material: str = "",
-) -> AgentReply | None:
+) -> AgentReply | object | None:
     """One model call that may draw a picture, write a file, or simply answer.
 
     ``None`` means the tools were not offered at all (disabled, no allowance, a
-    provider without tools) and the caller answers through the ordinary path.
+    provider without tools) and the caller answers through the ordinary path;
+    ``_TOOLS_FAILED`` means they were offered and the call failed.
 
     A provider failure here is not fatal: the caller answers without the tools,
     so a model that cannot do them never costs the user a reply.
@@ -3533,12 +3540,12 @@ async def _tools_reply(
         )
     except ProviderError as exc:
         logger.warning("Tool reply failed code=%s; answering without tools", exc.code.value)
-        return None
+        return _TOOLS_FAILED
     except Exception as exc:
         # Any other failure (a bug, a cancelled task, a provider that broke its
         # own contract) must cost the tools, never the whole reply.
         logger.error("Tool reply crashed type=%s; answering without tools", type(exc).__name__)
-        return None
+        return _TOOLS_FAILED
 
 
 async def _send_payload_file(update: Update, payload: FilePayload, lang: str) -> None:
@@ -3730,6 +3737,8 @@ async def _best_effort_cleanup(label: str, operation) -> None:
 
 async def main_async() -> None:
     config.SETTINGS.validate(require_telegram=True)
+    # A broken prompts.toml stops the start here, not on the first user message.
+    logger.info("Prompts loaded count=%d path=%s", prompts.validate(), prompts.PROMPTS_PATH)
     ops_alerts.configure(
         ops_alerts.AlertSettings(
             command=ops_alerts.parse_command(config.SETTINGS.ops_alert_command),

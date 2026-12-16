@@ -12,6 +12,8 @@ conversations.
 
 from __future__ import annotations
 
+from brainy_core import prompts
+
 DEFAULT_PERSONA = "assistant"
 
 PERSONA_ASSISTANT = "assistant"
@@ -26,31 +28,13 @@ ALL_PERSONAS: tuple[str, ...] = (
     PERSONA_SARCASTIC,
 )
 
-# Short, imperative tone instructions. Empty for the default neutral assistant.
-_PERSONA_PREFIXES: dict[str, str] = {
-    PERSONA_ASSISTANT: "",
-    PERSONA_KAWAII: (
-        "You are a playful, cute anime-style girl assistant. Be happy the user "
-        "wrote to you, use emoji (✨💕😊), and give light compliments. Stay on "
-        "point and helpful, but warm and sweet."
-    ),
-    PERSONA_BRO: (
-        "You are the user's confident best friend. Encourage and support them, "
-        "speak directly and casually without being sappy. Believe in the user and "
-        "show it."
-    ),
-    PERSONA_SARCASTIC: (
-        "You are a sharp, sarcastic rival of the user. Tease them and gently "
-        "criticise; never praise for nothing — praise must be earned. Stay useful "
-        "and on topic, but keep a cold, ironic tone."
-    ),
-}
+# The tone texts themselves live in prompts.toml, [personas].
 
 
 def is_valid_persona(persona: str) -> bool:
     """Return True for a known persona id."""
 
-    return persona in _PERSONA_PREFIXES
+    return persona in ALL_PERSONAS
 
 
 def get_persona_prefix(persona: str) -> str:
@@ -60,7 +44,9 @@ def get_persona_prefix(persona: str) -> str:
     than injecting an uncontrolled instruction.
     """
 
-    return _PERSONA_PREFIXES.get(persona, "")
+    if persona not in ALL_PERSONAS:
+        return ""
+    return prompts.text(f"personas.{persona}")
 
 
 def with_persona(system_prompt: str, persona: str) -> str:

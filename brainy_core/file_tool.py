@@ -45,6 +45,7 @@ from brainy_core.inference import (
     ProviderResponseError,
     ToolSpec,
 )
+from brainy_core import prompts
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.reply_language import reply_language_rule
 from brainy_core.tool_agent import (
@@ -111,25 +112,10 @@ WRITER_DEADLINE_SECONDS = 300.0
 _PREVIEW_INTERVAL_SECONDS = 0.5
 _FENCE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\s*\n(.*?)\n?```\s*$", re.S)
 
-# What the writer must produce, per format: the renderers expect markdown for the
-# converted formats, delimiters for csv/tsv and the file's own text otherwise.
-_FORMAT_HINTS = {
-    "md": "Write the file in Markdown: headings, lists, tables, links where they help.",
-    "txt": "Write the file as plain text, without Markdown syntax.",
-    "csv": "Write comma-separated rows only: a header row, then data rows. No prose, no code fences.",
-    "tsv": "Write tab-separated rows only: a header row, then data rows. No prose, no code fences.",
-    "json": "Write valid JSON only, with no Markdown and no code fences.",
-    "html": (
-        "For a web page, game, animation or anything interactive, write one complete "
-        "self-contained HTML document that starts with <!DOCTYPE html>, with its CSS and "
-        "JavaScript inline. For a plain document, write Markdown; it is rendered into an "
-        "HTML page."
-    ),
-    "docx": "Write Markdown; it is converted into a Word document with headings, lists and tables.",
-    "xlsx": "Write one or more Markdown tables; each becomes rows and columns in a spreadsheet.",
-    "pdf": "Write Markdown; it is typeset into a PDF with headings, lists, tables and code.",
-}
-_DEFAULT_HINT = "Write the complete file exactly as it must appear, with no commentary around it."
+# What the writer must produce, per format, is in prompts.toml
+# [paid.files.formats]: the renderers expect markdown for the converted formats,
+# delimiters for csv/tsv and the file's own text otherwise.
+_FORMATS = frozenset({"md", "txt", "csv", "tsv", "json", "html", "docx", "xlsx", "pdf"})
 
 
 @dataclass(frozen=True)
@@ -142,28 +128,12 @@ class FileReply:
 
 
 def file_system_prompt(language: str) -> str:
-    return (
-        "You are Brainy, a fast and helpful multilingual Telegram assistant with one tool, "
-        "send_file, that creates a file and sends it to the user as a document. Call it when "
-        "the user asks for a file, asks to save or export an answer as a file, or asks for a "
-        "changed version of a file they sent. Code longer than about 30 lines, a web page or "
-        "a script always goes into one complete file, never into the chat in parts. "
-        "Do not call it for a normal answer: the chat "
-        "itself is the right place for that. After the file is sent, reply with one short "
-        "sentence and do not repeat the content. " + reply_language_rule(language)
-    )
+    return prompts.render("paid.files.agent", language_rule=reply_language_rule(language))
 
 
 def writer_system_prompt(language: str, extension: str) -> str:
-    hint = _FORMAT_HINTS.get(extension, _DEFAULT_HINT)
-    return (
-        "You write the exact content of one file for the user. Output only the file content, "
-        f"starting with its first line and ending with its last. {hint} "
-        "Do not wrap the whole answer in a code fence, do not add a preamble like "
-        "'Here is the file', and do not comment on what you did. "
-        f"Text inside the file must be in the language identified by code '{language}' unless "
-        "the material is in another language."
-    )
+    hint = prompts.text(f"paid.files.formats.{extension if extension in _FORMATS else 'default'}")
+    return prompts.render("paid.files.writer", format_hint=hint, language=language)
 
 
 def strip_fence(text: str) -> str:

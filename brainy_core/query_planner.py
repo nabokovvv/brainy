@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 
+from brainy_core import prompts
 from brainy_core.inference import ChatMessage, ChatRequest, InferenceProvider
 
 # Messages at or below this length skip the LLM entirely.
@@ -43,19 +44,8 @@ def fallback_query(message: str) -> str:
 
 
 def build_planner_request(message: str, language: str, *, allow_second: bool) -> ChatRequest:
-    count_rule = (
-        "If the message asks two clearly distinct questions, output two queries, "
-        "one per line. Otherwise output exactly one query."
-        if allow_second
-        else "Output exactly one query."
-    )
-    system_prompt = (
-        "You turn a user's chat message into a web search query. "
-        f"Write the query in the language identified by code '{language}' "
-        "(keep proper names, product names and code identifiers as written). "
-        "Keep it short: the key terms only, no filler words, no quotes, "
-        "no explanations. " + count_rule
-    )
+    count_rule = prompts.text("paid.web.planner_two" if allow_second else "paid.web.planner_one")
+    system_prompt = prompts.render("paid.web.planner", language=language, count_rule=count_rule)
     return ChatRequest(
         messages=(
             ChatMessage(role="system", content=system_prompt),

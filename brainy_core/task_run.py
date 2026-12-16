@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 
 from brainy_core.inference import ChatMessage, ChatRequest, InferenceProvider
+from brainy_core import prompts
 from brainy_core.persona import DEFAULT_PERSONA, with_persona
 from brainy_core.reply_language import reply_language_rule
 
@@ -33,12 +34,7 @@ _THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
 def scheduled_rule(now_text: str) -> str:
     """The sentence that tells the model this is a scheduled run, not a chat turn."""
 
-    return (
-        "This message is a request the user scheduled earlier; the bot runs it now and "
-        f"sends your reply to them. It is now {now_text} for the user. Carry out the "
-        "request now and reply with the result only: no greeting, no questions back, no "
-        "offer to schedule or remind - the schedule already exists."
-    )
+    return prompts.render("paid.scheduled.rule", now=now_text)
 
 
 def build_scheduled_request(
@@ -47,12 +43,11 @@ def build_scheduled_request(
     """One plain model call for a request that needs no web."""
 
     system_prompt = with_persona(
-        "You are Brainy, a helpful multilingual Telegram assistant. "
-        + scheduled_rule(now_text)
-        + " If something needs fresh facts you do not have, say so briefly instead of "
-        "inventing them. "
-        + reply_language_rule(language)
-        + " Keep it concise and easy to read on a phone.",
+        prompts.render(
+            "paid.scheduled.plain",
+            scheduled_rule=scheduled_rule(now_text),
+            language_rule=reply_language_rule(language),
+        ),
         persona,
     )
     return ChatRequest(

@@ -21,6 +21,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
+from brainy_core import prompts
 from brainy_core.inference import ToolSpec
 from brainy_core.page_watch import MIN_PAGE_CHARS, PageText
 from brainy_core.tasks import (
@@ -318,26 +319,15 @@ def task_rule(known_tz: str, now_text: str) -> str:
     """When to call the tool; ``now_text`` is the user's local date and time."""
 
     zone = (
-        f"The user's time zone is {known_tz}; now it is {now_text} there."
+        prompts.render("paid.tasks.zone_known", timezone=known_tz, now=now_text)
         if known_tz
-        else (
-            f"The user's time zone is not known (UTC now: {now_text}). 'In N minutes or hours' "
-            "needs no zone - use in_minutes. For a clock time, pass 'timezone' if the "
-            "conversation says where the user is; otherwise ask which city they are in first."
-        )
+        else prompts.render("paid.tasks.zone_unknown", now=now_text)
     )
-    return (
-        "Call schedule_task only when the user asks to be reminded of something, to be "
-        "written to later, or to have something done for them regularly or at a set time. "
-        "For a request to run later, do not carry it out now: offer the task. To be told when "
-        "something on a web page changes (a price, terms, a list), use kind=monitor with the "
-        "page's link; ask for the link if there is none. A user can have "
-        f"{LIMITS[KIND_REQUEST_WEB]} scheduled request with web search and "
-        f"{LIMITS[KIND_REQUEST]} tasks without it (requests and page watches together), each "
-        "run at most once a day. The tool shows a card "
-        "the user confirms with a button: never say a task is set, changed or deleted - you "
-        "cannot list, change or delete tasks, the user does that with /tasks. "
-        f"{zone}"
+    return prompts.render(
+        "paid.tasks.rule",
+        limit_web=LIMITS[KIND_REQUEST_WEB],
+        limit_plain=LIMITS[KIND_REQUEST],
+        zone=zone,
     )
 
 

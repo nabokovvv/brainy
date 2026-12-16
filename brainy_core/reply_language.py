@@ -9,18 +9,12 @@ Russian, because the old rule only allowed another language when asked for
 
 from __future__ import annotations
 
-from brainy_core.math_text import MATH_RULE
+from brainy_core import prompts
 
 
 def reply_language_rule(language: str) -> str:
-    return (
-        f"Reply in the language identified by code '{language}' (the user's chosen language), "
-        "unless the user explicitly asks for another one. Exception for a text the user will "
-        "use elsewhere: a translation is written in the target language, in full, paragraph "
-        "by paragraph, without shortening; a letter, post or message requested in another "
-        "language, or requested while writing in another language, is written in that "
-        f"language. Keep any comment around such a text in '{language}'. " + MATH_RULE
-        # Rides along here because every prompt that writes for the chat uses this sentence.
+    return prompts.render(
+        "shared.language_rule", language=language, math=prompts.text("shared.math")
     )
 
 

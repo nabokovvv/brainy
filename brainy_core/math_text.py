@@ -12,10 +12,6 @@ from __future__ import annotations
 
 import re
 
-MATH_RULE = (
-    "Write formulas as plain text with Unicode symbols (for example 690 / 60 = 11,5 h, "
-    "x² + y², √2, ×, ÷, ≤, π), never LaTeX or $...$: the chat cannot render it."
-)
 
 _FENCE = re.compile(r"(```.*?(?:```|\Z)|`[^`\n]*`)", re.DOTALL)
 _DISPLAY = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.DOTALL)
@@ -70,4 +66,4 @@ def latex_to_text(text: str) -> str:
     return "".join(part if index % 2 else _convert_prose(part) for index, part in enumerate(parts))
 
 
-__all__ = ["MATH_RULE", "latex_to_text"]
+__all__ = ["latex_to_text"]
