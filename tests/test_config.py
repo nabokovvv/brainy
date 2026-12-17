@@ -20,6 +20,16 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(settings.web_enabled_default)
         self.assertEqual(settings.whisper_backend, "cpp")
 
+    def test_cloud_voice_needs_the_gateway_key_and_keeps_local_fallbacks(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "OMNIROUTER_API_KEY"):
+            Settings.from_env({"WHISPER_BACKEND": "cloud"}).validate()
+
+        settings = Settings.from_env({"WHISPER_BACKEND": "cloud", "OMNIROUTER_API_KEY": "k"})
+        settings.validate()
+
+        self.assertEqual(settings.stt_cloud_model, "groq/whisper-large-v3-turbo")
+        self.assertTrue(settings.rumble_script and settings.whisper_cpp_model)
+
     def test_documents_go_to_the_chat_provider_by_default(self) -> None:
         settings = Settings.from_env({})
 

@@ -98,6 +98,7 @@ class Settings:
     whisper_cpp_ffmpeg: str
     rumble_python: str
     rumble_script: str
+    stt_cloud_model: str
     web_enabled_default: bool
     web_agent_enabled: bool
     search_backend: str
@@ -216,6 +217,7 @@ class Settings:
             rumble_script=source.get(
                 "RUMBLE_SCRIPT", "~/services/stt-rumble/transcribe.py"
             ).strip(),
+            stt_cloud_model=source.get("STT_CLOUD_MODEL", "groq/whisper-large-v3-turbo").strip(),
             web_enabled_default=_env_bool(source.get("WEB_ENABLED_DEFAULT"), default=False),
             # Web ON lets the model choose when to search. Set to false to return
             # to the fixed search-then-answer pipeline without a code rollback.
@@ -353,11 +355,18 @@ class Settings:
             errors.append("ACCESS_DB_PATH must be non-empty when ACCESS_CODES_ENABLED is on")
         if self.tasks_enabled and not self.tasks_db_path:
             errors.append("TASKS_DB_PATH must be non-empty when TASKS_ENABLED is on")
-        if self.whisper_backend not in {"python", "cpp", "rumble"}:
-            errors.append("WHISPER_BACKEND must be 'python', 'cpp' or 'rumble'")
-        if self.whisper_backend == "rumble" and not (self.rumble_python and self.rumble_script):
+        if self.whisper_backend not in {"python", "cpp", "rumble", "cloud"}:
+            errors.append("WHISPER_BACKEND must be 'python', 'cpp', 'rumble' or 'cloud'")
+        if self.whisper_backend in {"rumble", "cloud"} and not (
+            self.rumble_python and self.rumble_script
+        ):
             errors.append("RUMBLE_PYTHON and RUMBLE_SCRIPT must be non-empty")
-        if self.whisper_backend in {"cpp", "rumble"}:
+        if self.whisper_backend == "cloud":
+            if not self.omnirouter_api_key:
+                errors.append("OMNIROUTER_API_KEY is required for WHISPER_BACKEND=cloud")
+            if not self.stt_cloud_model:
+                errors.append("STT_CLOUD_MODEL must be non-empty")
+        if self.whisper_backend in {"cpp", "rumble", "cloud"}:
             if not self.whisper_cpp_executable:
                 errors.append("WHISPER_CPP_EXECUTABLE must be non-empty")
             if not self.whisper_cpp_model:
@@ -421,6 +430,7 @@ WHISPER_CPP_MODEL = SETTINGS.whisper_cpp_model
 WHISPER_CPP_FFMPEG = SETTINGS.whisper_cpp_ffmpeg
 RUMBLE_PYTHON = SETTINGS.rumble_python
 RUMBLE_SCRIPT = SETTINGS.rumble_script
+STT_CLOUD_MODEL = SETTINGS.stt_cloud_model
 
 # Dormant research defaults. These utilities are not imported by the fast runtime;
 # Stage 2 will replace module globals with injected adapter settings.

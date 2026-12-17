@@ -8,6 +8,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+import httpx
+
 
 class WhisperModel(Protocol):
     def transcribe(self, audio_path: str, **options: Any) -> dict[str, Any]: ...
@@ -120,6 +122,73 @@ class WhisperCppTranscriber:
         except TimeoutError:
             process.kill()
             await asyncio.wait_for(process.wait(), timeout=5)
+
+
+class CloudTranscriber:
+    """Send a voice note to an OpenAI-compatible transcription endpoint (OmniRoute).
+
+    Any transport error, non-200 answer or empty text hands the note to the local
+    fallback, so the cloud being down never costs the user their voice message.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        fallback: Any | None = None,
+        timeout: float = 30,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if not all(str(value).strip() for value in (base_url, api_key, model)):
+            raise ValueError("Cloud STT base URL, key and model must be non-empty.")
+        self._url = base_url.rstrip("/") + "/audio/transcriptions"
+        self._api_key = api_key
+        self._model = model
+        self._fallback = fallback
+        self._timeout = timeout
+        self._client = client
+
+    async def transcribe(self, audio_path: str | Path, *, language: str) -> str:
+        path = str(audio_path)
+        if not path or not language.strip():
+            raise ValueError("Audio path and language must be non-empty.")
+        try:
+            return await self._run_cloud(path)
+        except WhisperTranscriptionError:
+            if self._fallback is None:
+                raise
+            return await self._fallback.transcribe(path, language=language)
+
+    async def _run_cloud(self, path: str) -> str:
+        # The speech language is detected by the model: the chat UI language says
+        # nothing about what the user speaks. Telegram's ``.oga`` suffix is rejected
+        # by Whisper backends, so the upload is named ``.ogg`` (same Opus container).
+        audio = await asyncio.to_thread(Path(path).read_bytes)
+        client = self._client or httpx.AsyncClient()
+        try:
+            response = await client.post(
+                self._url,
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                data={"model": self._model},
+                files={"file": ("voice.ogg", audio, "audio/ogg")},
+                timeout=self._timeout,
+            )
+        except httpx.HTTPError as exc:
+            raise WhisperTranscriptionError("Cloud transcription is unreachable.") from exc
+        finally:
+            if self._client is None:
+                await client.aclose()
+        if response.status_code != 200:
+            raise WhisperTranscriptionError("Cloud transcription failed.")
+        try:
+            text = str(response.json().get("text") or "").strip()
+        except (ValueError, AttributeError) as exc:
+            raise WhisperTranscriptionError("Cloud transcription returned no text.") from exc
+        if not text:
+            raise WhisperTranscriptionError("Cloud transcription returned an empty text.")
+        return text
 
 
 class RumbleTranscriber:

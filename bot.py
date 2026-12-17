@@ -127,7 +127,12 @@ from brainy_core.weekly_analytics import WeeklyAnalytics, week_start
 from brainy_core.search import SearchProvider
 from brainy_core.scheduling import StablePriorityQueue
 from brainy_core.web_agent import PROGRESS_READ, PROGRESS_SEARCH, WebAgent
-from brainy_core.voice import RumbleTranscriber, WhisperCppTranscriber, WhisperTranscriber
+from brainy_core.voice import (
+    CloudTranscriber,
+    RumbleTranscriber,
+    WhisperCppTranscriber,
+    WhisperTranscriber,
+)
 from localization import Translator
 from page_processor import PageFetcher, fetch_page, public_only_connector
 from brainy_core.page_watch import (
@@ -3881,16 +3886,24 @@ async def main_async() -> None:
     translator = Translator("translations.json")
     request_queue = StablePriorityQueue(maxsize=100)
     llm_semaphore = asyncio.Semaphore(1)
-    if config.WHISPER_BACKEND in {"cpp", "rumble"}:
+    if config.WHISPER_BACKEND in {"cpp", "rumble", "cloud"}:
         whisper_transcriber = WhisperCppTranscriber(
             executable=config.WHISPER_CPP_EXECUTABLE,
             model_path=config.WHISPER_CPP_MODEL,
             ffmpeg_executable=config.WHISPER_CPP_FFMPEG,
         )
-        if config.WHISPER_BACKEND == "rumble":
+        if config.WHISPER_BACKEND in {"rumble", "cloud"}:
             whisper_transcriber = RumbleTranscriber(
                 python_executable=config.RUMBLE_PYTHON,
                 script_path=config.RUMBLE_SCRIPT,
+                fallback=whisper_transcriber,
+            )
+        if config.WHISPER_BACKEND == "cloud":
+            # Cloud first (fast, no GPU on the shared Mac mini), then the local chain.
+            whisper_transcriber = CloudTranscriber(
+                base_url=config.SETTINGS.omnirouter_base_url,
+                api_key=config.SETTINGS.omnirouter_api_key or "",
+                model=config.STT_CLOUD_MODEL,
                 fallback=whisper_transcriber,
             )
     else:

@@ -10,7 +10,10 @@ import unittest
 
 from pathlib import Path
 
+import httpx
+
 from brainy_core.voice import (
+    CloudTranscriber,
     RumbleTranscriber,
     WhisperCppTranscriber,
     WhisperTranscriber,
@@ -348,6 +351,76 @@ class RumbleTranscriberTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(WhisperTranscriptionError, "Rumble"):
             await transcriber.transcribe("v.oga", language="en")
+
+
+class CloudTranscriberTests(unittest.IsolatedAsyncioTestCase):
+    def _audio(self) -> str:
+        directory = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        path = directory / "voice.oga"
+        path.write_bytes(b"OggS-fake")
+        return str(path)
+
+    def _transcriber(self, handler, fallback=None) -> CloudTranscriber:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        return CloudTranscriber(
+            base_url="http://gw/v1/",
+            api_key="k",
+            model="groq/whisper-large-v3-turbo",
+            fallback=fallback,
+            client=client,
+        )
+
+    async def test_posts_model_and_ogg_file_and_returns_text(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"text": "  привет  "})
+
+        fallback = _FallbackTranscriber()
+        text = await self._transcriber(handler, fallback).transcribe(self._audio(), language="ru")
+
+        self.assertEqual(text, "привет")
+        self.assertEqual(fallback.calls, [])
+        request = seen[0]
+        self.assertEqual(str(request.url), "http://gw/v1/audio/transcriptions")
+        self.assertEqual(request.headers["authorization"], "Bearer k")
+        body = request.read()
+        self.assertIn(b"groq/whisper-large-v3-turbo", body)
+        self.assertIn(b'filename="voice.ogg"', body)
+        self.assertIn(b"OggS-fake", body)
+
+    async def test_error_status_empty_text_or_bad_json_use_fallback(self) -> None:
+        responses = [
+            httpx.Response(503, json={"error": "down"}),
+            httpx.Response(200, json={"text": "   "}),
+            httpx.Response(200, content=b"not json"),
+        ]
+        for response in responses:
+            fallback = _FallbackTranscriber()
+            audio = self._audio()
+            transcriber = self._transcriber(lambda _r, response=response: response, fallback)
+
+            self.assertEqual(await transcriber.transcribe(audio, language="en"), "fallback text")
+            self.assertEqual(fallback.calls, [(audio, "en")])
+
+    async def test_unreachable_gateway_uses_fallback(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        fallback = _FallbackTranscriber()
+        audio = self._audio()
+        text = await self._transcriber(handler, fallback).transcribe(audio, language="ru")
+
+        self.assertEqual(text, "fallback text")
+        self.assertEqual(fallback.calls, [(audio, "ru")])
+
+    async def test_failure_without_fallback_is_a_safe_error(self) -> None:
+        transcriber = self._transcriber(lambda _r: httpx.Response(500))
+
+        with self.assertRaisesRegex(WhisperTranscriptionError, "Cloud"):
+            await transcriber.transcribe(self._audio(), language="en")
 
 
 if __name__ == "__main__":
